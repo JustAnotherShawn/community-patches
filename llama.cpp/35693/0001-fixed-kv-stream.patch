@@ -1,0 +1,260 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc1a34978..3c8519210 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -16,6 +16,8 @@
+ #include "common.h"
+ #include "tiled/tiled.h"
+ 
++extern int64_t ggml_cpu_expt_kv_groups(const struct ggml_tensor * dst, bool planning);
++
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+ #include <malloc.h> // using malloc.h with MSC/MINGW
+ #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
+@@ -3199,6 +3201,13 @@ struct ggml_cplan ggml_graph_plan(
+                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
+                         size_t n_chunks = n_tasks;
++                        {
++                            const int64_t fc = ggml_cpu_expt_kv_groups(node,true);
++                            if (fc > 0) {
++                                const size_t nc = (size_t) (1 + (node->src[1]->ne[1] - 1) / fc);
++                                n_chunks = MAX(n_chunks, nc);
++                            }
++                        }
+                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+ 
+                         cur += MAX(prefill, decode);
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index eccb836ab..633532ba7 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11,6 +11,8 @@
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
++#include <cstdlib>
++#include <cstring>
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -9498,6 +9500,179 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+     }
+ }
+ 
++// Experimental CPU decode for 16 Q heads sharing 8 KV heads (D=128).
++// Keep a complete query pair on one worker. One 256-row mathematical group
++// can be streamed in smaller physical tiles without changing summation order.
++#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE) && !defined(__ARM_FEATURE_SVE)
++#define M5_HAVE_PAIR 1
++static bool m5_eligible(const ggml_tensor * dst) {
++    const ggml_tensor * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * m=dst->src[3];
++    float par[3];
++    memcpy(par, dst->op_params, sizeof(par));
++    return q->type==GGML_TYPE_F32 && k->type==GGML_TYPE_F16 && v->type==GGML_TYPE_F16 &&
++        dst->type==GGML_TYPE_F32 && q->ne[0]==128 && k->ne[0]==128 && v->ne[0]==128 &&
++        q->ne[1]==1 && q->ne[2]==16 && q->ne[3]==1 &&
++        k->ne[1]>=512 && k->ne[1]==v->ne[1] &&
++        k->ne[2]==8 && v->ne[2]==8 && k->ne[3]==1 && v->ne[3]==1 &&
++        q->nb[0]==4 && k->nb[0]==2 && v->nb[0]==2 && dst->nb[0]==4 &&
++        (!m || (m->type==GGML_TYPE_F16 && m->ne[0]>=k->ne[1] && m->nb[0]==2 &&
++                m->ne[2]==1 && m->ne[3]==1)) &&
++        !dst->src[4] && !dst->src[5] && !dst->src[6] && !dst->src[7] &&
++        par[1]==0.f && par[2]==0.f;
++}
++struct m5_dots { float a, b; };
++static inline float m5_sum64(const float32x4_t * x) {
++    return vaddvq_f32(vaddq_f32(vaddq_f32(x[0],x[2]),vaddq_f32(x[1],x[3])));
++}
++static inline m5_dots m5_dot2(const ggml_fp16_t * k, const float * a, const float * b) {
++    // Match the CPU F16 x F32 dot: two 64-wide SIMD reductions added in double.
++    double da=0., db=0.;
++    for (int half=0;half<128;half+=64) {
++        float32x4_t xa[4]={}, xb[4]={};
++        for (int i=half;i<half+64;i+=16) {
++            for (int j=0;j<4;j+=2) {
++                const int d=i+4*j;
++                const float16x8_t w=vld1q_f16((const __fp16 *)(k+d));
++                const float32x4_t lo=vcvt_f32_f16(vget_low_f16(w)), hi=vcvt_f32_f16(vget_high_f16(w));
++                xa[j]=vfmaq_f32(xa[j],lo,vld1q_f32(a+d));
++                xb[j]=vfmaq_f32(xb[j],lo,vld1q_f32(b+d));
++                xa[j+1]=vfmaq_f32(xa[j+1],hi,vld1q_f32(a+d+4));
++                xb[j+1]=vfmaq_f32(xb[j+1],hi,vld1q_f32(b+d+4));
++            }
++        }
++        da+=m5_sum64(xa); db+=m5_sum64(xb);
++    }
++    return {(float)da,(float)db};
++}
++struct alignas(64) m5_acc {
++    float x[128]={};
++    float top=-INFINITY, sum=0.f;
++    inline float step(float score) {
++        float ms=1.f, vs=1.f;
++        if (score>top) {
++            ms=expf(top-score); top=score;
++            ggml_vec_scale_f32(128,x,ms);
++        } else {
++            vs=expf(score-top);
++        }
++        sum=fmaf(sum,ms,vs);
++        return vs;
++    }
++    inline void merge(const m5_acc & c) {
++        if (c.sum==0.f) return;
++        const float hi=fmaxf(top,c.top);
++        const float old=expf(top-hi), fresh=expf(c.top-hi);
++        for (int d=0;d<128;d+=4) {
++            const auto p=vmulq_n_f32(vld1q_f32(c.x+d),fresh);
++            vst1q_f32(x+d,vfmaq_n_f32(p,vld1q_f32(x+d),old));
++        }
++        sum=fmaf(sum,old,c.sum*fresh); top=hi;
++    }
++    inline void finish(void * dest) {
++        if (sum!=0.f) ggml_vec_scale_f32(128,x,1.f/sum);
++        memcpy(dest,x,sizeof(x));
++    }
++};
++static inline void m5_add2(const ggml_fp16_t * v, float * a, float * b, float wa, float wb) {
++    for(int d=0;d<128;d+=8) {
++        const float16x8_t w=vld1q_f16((const __fp16 *)(v+d));
++        const float32x4_t lo=vcvt_f32_f16(vget_low_f16(w)), hi=vcvt_f32_f16(vget_high_f16(w));
++        vst1q_f32(a+d,  vfmaq_n_f32(vld1q_f32(a+d),  lo,wa));
++        vst1q_f32(b+d,  vfmaq_n_f32(vld1q_f32(b+d),  lo,wb));
++        vst1q_f32(a+d+4,vfmaq_n_f32(vld1q_f32(a+d+4),hi,wa));
++        vst1q_f32(b+d+4,vfmaq_n_f32(vld1q_f32(b+d+4),hi,wb));
++    }
++}
++template<int TILE, int PAIRS=1, int AHEAD=0>
++static void m5_stream(const ggml_compute_params * params, ggml_tensor * dst) {
++    static_assert(TILE>=1 && TILE<=256 && 256%TILE==0,"invalid row tile");
++    const auto * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * mask=dst->src[3];
++    const auto * mp=mask ? (const ggml_fp16_t *)mask->data : nullptr;
++    float scale;
++    memcpy(&scale,dst->op_params,sizeof(scale));
++    for (int group=params->ith;group<8;group+=PAIRS*params->nth) {
++        m5_acc sum_a[PAIRS], sum_b[PAIRS];
++        for (int64_t start=0;start<k->ne[1];start+=256) {
++            const int64_t end=std::min(start+256,k->ne[1]);
++            for (int lane=0;lane<PAIRS;++lane) {
++                const int h=group+lane*params->nth;
++                if (h>=8) break;
++                auto * qa=(const float *)((const char *)q->data+(2*h)*q->nb[2]);
++                auto * qb=(const float *)((const char *)q->data+(2*h+1)*q->nb[2]);
++                auto * keys=(const char *)k->data+h*k->nb[2];
++                auto * values=(const char *)v->data+h*v->nb[2];
++                m5_acc part_a, part_b;
++                for(int64_t base=start;base<end;base+=TILE) {
++                    const int nt=(int)std::min<int64_t>(TILE,end-base);
++                    struct Row { float a,b; int off; };
++                    Row rows[TILE];
++                    int count=0;
++                    for(int i=0;i<nt;++i) {
++                        const int64_t r=base+i;
++                        const float mv=mp ? GGML_CPU_FP16_TO_FP32(mp[r]) : 0.f;
++                        if (mv==-INFINITY) continue;
++                        if constexpr (AHEAD>0) {
++                            if (r+AHEAD<end) {
++                                __builtin_prefetch(keys+(r+AHEAD)*k->nb[1],0,3);
++                                __builtin_prefetch(keys+(r+AHEAD)*k->nb[1]+128,0,3);
++                            }
++                        }
++                        auto dot=m5_dot2((const ggml_fp16_t *)(keys+r*k->nb[1]),qa,qb);
++                        dot.a*=scale; dot.b*=scale;
++                        rows[count++]={dot.a+mv,dot.b+mv,i};
++                    }
++                    for(int i=0;i<count;++i) {
++                        if constexpr (AHEAD>0) {
++                            if(i+AHEAD<count) {
++                                const auto next=base+rows[i+AHEAD].off;
++                                __builtin_prefetch(values+next*v->nb[1],0,3);
++                                __builtin_prefetch(values+next*v->nb[1]+128,0,3);
++                            }
++                        }
++                        const auto r=rows[i];
++                        const float wa=part_a.step(r.a), wb=part_b.step(r.b);
++                        m5_add2((const ggml_fp16_t *)(values+(base+r.off)*v->nb[1]),part_a.x,part_b.x,wa,wb);
++                    }
++                }
++                sum_a[lane].merge(part_a); sum_b[lane].merge(part_b);
++            }
++        }
++        for (int lane=0;lane<PAIRS;++lane) {
++            const int h=group+lane*params->nth;
++            if (h>=8) break;
++            sum_a[lane].finish((char *)dst->data+(2*h)*dst->nb[1]);
++            sum_b[lane].finish((char *)dst->data+(2*h+1)*dst->nb[1]);
++        }
++    }
++    // All outputs owned by their writer. The normal graph synchronization still applies.
++}
++#endif
++
++extern "C" int64_t ggml_cpu_expt_kv_groups(const ggml_tensor * dst, bool planning);
++extern "C" int64_t ggml_cpu_expt_kv_groups(const ggml_tensor * dst, bool planning) {
++    // Read once so planning and execution always agree on the workspace.
++    static const int64_t chunk = []() -> int64_t {
++        const char * s = std::getenv("GGML_FA_FIXED_KV_CHUNK");
++        if (!s || !*s) return 0;
++        int64_t rows = 0;
++        for (; *s; ++s) {
++            if (*s < '0' || *s > '9') return 0;
++            rows = rows*10 + (*s - '0');
++            if (rows > INT32_MAX) return 0;
++        }
++        return rows;
++    }();
++#ifdef M5_HAVE_PAIR
++    // The fused path uses private fixed-size accumulators. Leave the ordinary
++    // graph workspace available to prefill, reference and non-split paths.
++    if (planning && chunk==256 && m5_eligible(dst)) return 0;
++#else
++    GGML_UNUSED(dst);
++    GGML_UNUSED(planning);
++#endif
++    return chunk;
++}
++
+ // Reduction function: combines partial results across KV chunks
+ // Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
+ static void ggml_flash_attn_ext_reduce_partials(
+@@ -9627,7 +9802,38 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+ 
+-    if (use_split_kv_path) {
++    // Fixed grouping adapted from sofianelounici, ggml-org/llama.cpp issue 35693.
++    // Assign (head, slice) pairs to threads and merge slices in index order.
++    const int64_t fixed_kv_chunk=ggml_cpu_expt_kv_groups(dst,false);
++#ifdef M5_HAVE_PAIR
++    if (use_split_kv_path && fixed_kv_chunk==256 && m5_eligible(dst)) {
++        m5_stream<64,2,8>(params,dst);
++        return;
++    }
++#endif
++    if (use_split_kv_path && fixed_kv_chunk > 0) {
++        const int64_t chunk_size = fixed_kv_chunk;
++        const int64_t n_chunks   = 1 + (nek1 - 1) / chunk_size;
++
++        const int64_t partial_size   = 2 + DV;
++        float *       partials_base  = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
++        const int64_t partial_stride = n_chunks * partial_size;
++
++        const int64_t n_units = neq2 * n_chunks;
++        for (int64_t u = ith; u < n_units; u += nth) {
++            const int64_t q_head    = u % neq2;
++            const int64_t chunk_idx = u / neq2;
++            const int64_t ic_start  = chunk_idx * chunk_size;
++            const int64_t ic_end    = std::min(ic_start + chunk_size, nek1);
++            // one_chunk writes at partials + q_head*partial_stride
++            ggml_compute_forward_flash_attn_ext_f16_one_chunk(
++                params, dst, q_head, q_head + 1, ic_start, ic_end,
++                partials_base + chunk_idx * partial_size, partial_stride);
++        }
++
++        ggml_barrier(params->threadpool);
++        ggml_flash_attn_ext_reduce_partials(params, dst, n_chunks, chunk_size);
++    } else if (use_split_kv_path) {
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;
+ 
+         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]

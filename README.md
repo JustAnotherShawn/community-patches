@@ -1,0 +1,7 @@
+# Community patches
+
+Small experiments for open issues. Each folder links to the original report, credits the starting point and includes a way to check the result.
+
+| Project | Issue | Experiment |
+| --- | --- | --- |
+| llama.cpp | [#35693](https://github.com/ggml-org/llama.cpp/issues/35693) | [Do CPU thread counts change Flash Attention results?](llama.cpp/35693/) |

@@ -1,0 +1,52 @@
+diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
+index b5b5daf2a..d30eb9096 100644
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -7,8 +7,10 @@
+ #include "chat.h"
+ 
+ #include <clocale>
+ #include <cstdio>
++#include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <fstream>
+ #include <iostream>
+@@ -663,9 +665,36 @@ int llama_completion(int argc, char ** argv) {
+         embd.clear();
+ 
+         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+ 
++            // Optional local diagnostic for #35693. Capture the row before sampling.
++            static std::FILE * trace = []() -> std::FILE * {
++                const char * path = std::getenv("LLAMA_35693_TRACE");
++                if (!path || !*path) return nullptr;
++                auto * fp = std::fopen(path, "wbx");
++                if (!fp) {
++                    std::perror("creating trace");
++                    std::exit(2);
++                }
++                return fp;
++            }();
++            if (trace) {
++                const int32_t size = llama_vocab_n_tokens(vocab);
++                const int32_t pos = n_past;
++                const float * logits = llama_get_logits_ith(ctx, -1);
++                if (!logits || std::fwrite(&size, sizeof(size), 1, trace) != 1 ||
++                    std::fwrite(&pos, sizeof(pos), 1, trace) != 1 ||
++                    std::fwrite(logits, sizeof(float), size, trace) != static_cast<size_t>(size)) {
++                    std::fprintf(stderr, "Failed to write logit row\n");
++                    std::exit(2);
++                }
++            }
++
+             const llama_token id = common_sampler_sample(smpl, ctx, -1);
++            if (trace && (std::fwrite(&id, sizeof(id), 1, trace) != 1 || std::fflush(trace) != 0)) {
++                std::fprintf(stderr, "Failed to finish trace row\n");
++                std::exit(2);
++            }
+ 
+             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
+ 
+             // LOG_DBG("last: %s\n", string_from(ctx, smpl->prev.to_vector()).c_str());
