@@ -2,6 +2,10 @@
 
 [KonstantinUsanov and the Gehtsoft team](https://github.com/ggml-org/llama.cpp/issues/35870) shared a [cache-line padding patch](https://github.com/user-attachments/files/36840871/false-sharing-fixes.patch) for [llama.cpp b13368](https://github.com/ggml-org/llama.cpp/commit/7b923e60af99239b876f33c192b736623ab573cf). Thank you for making the proposal testable.
 
+**[V3 retest and 64 vs 128 byte measurements](v3/)** — The author fixed the overlap in v2 and restored the stock reduction in v3. V3 matched stock in the M5 checks, including the 128-worker case. The original replay and correction below cover v1 only.
+
+## Original v1 investigation
+
 **I’d leave cross-entropy unchanged for now.** Applying the attachment produced intermittent incorrect training losses on an Apple M5. The stock build passed. If keeping the padded subtotals, [fix-loss-layout.patch](fix-loss-layout.patch) is a small correction to apply **after** that exact attachment. It changes only the loss operation and its workspace reservation. There is no evidence here of an effect on generated text.
 
 ## See one failure

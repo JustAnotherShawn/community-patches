@@ -1,0 +1,240 @@
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+classes=128 examples=64 expected=4.8520302639 tolerance=1e-05
+threads=1 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=4 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08
+threads=8 failures=0/32 min=4.8520302773 max=4.8520302773 max_abs_error=1.333258037e-08

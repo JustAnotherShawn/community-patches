@@ -1,0 +1,3 @@
+classes=128256 examples=128 expected=11.7617835456 tolerance=1e-05
+threads=8 failures=0/3 min=11.7617816925 max=11.7617816925 max_abs_error=1.853059544e-06
+threads=128 failures=0/3 min=11.7617835999 max=11.7617835999 max_abs_error=5.428908878e-08

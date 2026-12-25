@@ -1,0 +1,17 @@
+Stock and v3, uniform loss
+1 worker     0 failures / 1,920 each
+4 workers    0 failures / 1,920 each
+8 workers    0 failures / 1,920 each
+
+128 workers at 128,256 classes and 128 rows
+Stock        0 failures / 3, absolute error 5.428908878e-08
+v2           3 failures / 3, absolute error 1.626675247e-05
+v3           0 failures / 3, absolute error 5.428908878e-08
+
+Stock compared with v3 at matching thread counts
+COUNT_EQUAL                 288 / 288 passed per build
+Nonuniform loss             160 / 160 results matched
+Extended nonuniform probe   100 / 100 results matched
+Extended uniform loss        18 / 18 results matched
+Gradients                    60 / 60 arrays matched (479,627,788 bytes per build)
+Flash Attention               8 / 8 outputs matched
