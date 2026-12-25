@@ -1,0 +1,48 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3004,6 +3004,8 @@
+     UNUSED(threadpool);
+ #endif
+ }
++
++__attribute__((visibility("default"))) int test_align_bytes = 1;
+ 
+ struct ggml_cplan ggml_graph_plan(
+           const struct ggml_cgraph * cgraph,
+@@ -3194,7 +3196,7 @@
+                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
+                         size_t n_chunks = n_tasks;
+-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
++                        size_t decode   = sizeof(float)*(neq2*n_chunks*(GGML_PAD((2+DV)*sizeof(float),test_align_bytes)/sizeof(float)) + n_tasks*(DK + 2*DV));
+ 
+                         cur += MAX(prefill, decode);
+                     } break;
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9498,6 +9498,7 @@
+     }
+ }
+ 
++extern "C" int test_align_bytes;
+ // Reduction function: combines partial results across KV chunks
+ // Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
+ static void ggml_flash_attn_ext_reduce_partials(
+@@ -9522,7 +9523,7 @@
+     float *       thread_wdata     = (float *) params->wdata + ith * wdata_per_thread;
+ 
+     const int64_t partials_offset  = nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+-    const int64_t partial_size     = 2 + DV;
++    const int64_t partial_size     = GGML_PAD((2 + DV)*sizeof(float), test_align_bytes)/sizeof(float);
+     const float * partials_base    = (const float *) params->wdata + partials_offset;
+ 
+     // Output layout
+@@ -9631,7 +9632,7 @@
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;
+ 
+         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
+-        const int64_t partial_size  = 2 + DV;
++        const int64_t partial_size  = GGML_PAD((2 + DV)*sizeof(float), test_align_bytes)/sizeof(float);
+         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+ 
+         const int64_t ic_start = ith * chunk_size;

@@ -1,0 +1,54 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3231,9 +3231,9 @@
+                 case GGML_OP_CROSS_ENTROPY_LOSS:
+                     {
+                         // [fsa-fix] the per-thread sums[] region is padded to a cache line
+                         // (see ggml_compute_forward_cross_entropy_loss_f32)
+-                        cur = GGML_PAD(ggml_type_size(node->type)*n_tasks, CACHE_LINE_SIZE) +
++                        cur = GGML_PAD(ggml_type_size(node->type), CACHE_LINE_SIZE)*n_tasks +
+                               ggml_type_size(node->type)*node->src[0]->ne[0]*n_tasks;
+                     } break;
+                 case GGML_OP_GATED_DELTA_NET:
+                     {
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12534,14 +12534,14 @@
+     const int nth = params->nth;
+ 
+     // [fsa-fix] the per-thread sums[] region is padded to a whole cache line (wsize is reserved
+     // accordingly in ggml_graph_plan); per-thread scratch st follows it
+-    const int64_t sums_stride_f32 = GGML_PAD(nth*(int64_t) sizeof(float), CACHE_LINE_SIZE) / (int64_t) sizeof(float);
++    const int64_t sums_stride_f32 = GGML_PAD((int64_t) sizeof(float), CACHE_LINE_SIZE) / (int64_t) sizeof(float);
+     float * sums =  (float *) params->wdata;
+-    float * st   = ((float *) params->wdata) + sums_stride_f32 + ith*nc;
++    float * st   = ((float *) params->wdata) + nth*sums_stride_f32 + ith*nc;
+     float sum_thread = 0.0f;
+ 
+-    GGML_ASSERT(params->wsize >= sizeof(float) * (sums_stride_f32 + nth * nc));
++    GGML_ASSERT(params->wsize >= sizeof(float) * (nth*sums_stride_f32 + nth * nc));
+ 
+     // rows per thread
+     const int64_t dr = (nr + nth - 1)/nth;
+ 
+@@ -12584,13 +12584,15 @@
+     ggml_barrier(params->threadpool);
+ 
+     if (ith == 0) {
+         float * dp = (float *) dst->data;
+-        float sum_all = 0.0f;
+-        for (int64_t i = 0; i < nth; ++i) {
+-            sum_all += sums[i*sums_stride_f32]; // [fsa-fix] strided read, replaces ggml_vec_sum_f32(nth, dp, sums)
+-        }
+-        dp[0] = -sum_all / (float) nr;
++        GGML_ASSERT(nth <= GGML_MAX_N_THREADS);
++        float compact[GGML_MAX_N_THREADS];
++        for (int i = 0; i < nth; ++i) {
++            compact[i] = sums[i*sums_stride_f32];
++        }
++        ggml_vec_sum_f32(nth, dp, compact);
++        dp[0] *= -1.0f / (float) nr;
+     }
+ }
+ 
+ void ggml_compute_forward_cross_entropy_loss(

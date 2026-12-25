@@ -1,0 +1,10 @@
+variant,threads,cases,failures
+stock,1,96,0
+stock,4,96,0
+stock,8,96,0
+submitted,1,96,0
+submitted,4,96,0
+submitted,8,96,0
+corrected,1,96,0
+corrected,4,96,0
+corrected,8,96,0
