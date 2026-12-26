@@ -1,0 +1,6 @@
+Filters: test/optimizer/partitioned_execution_truncated_keys.test
+
+[0/1] (0%): test/optimizer/partitioned_execution_truncated_keys.test
+[1/1] (100%): test/optimizer/partitioned_execution_truncated_keys.test took 1.771s
+===============================================================================
+All tests passed (7 assertions in 1 test case)

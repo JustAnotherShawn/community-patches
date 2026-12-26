@@ -1,0 +1,4 @@
+"{'approx_unique': 1, 'has_no_null': true, 'has_null': false, 'has_unicode': false, 'max': aaaaaaaaaaaa, 'max_string_length': 16, 'min': aaaaaaaaaaaa, 'min_string_length': 16, 'total_string_length': 78643200}","{'approx_unique': 1, 'has_no_null': true, 'has_null': false, 'has_unicode': false, 'max': aaaaaaaaaaaa, 'max_string_length': 16, 'min': aaaaaaaaaaaa, 'min_string_length': 16, 'total_string_length': 78643200}"
+1,2
+34404
+34405

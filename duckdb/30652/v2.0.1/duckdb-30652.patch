@@ -1,0 +1,12 @@
+--- a/src/optimizer/partitioned_execution.cpp
++++ b/src/optimizer/partitioned_execution.cpp
+@@ -190,4 +190,9 @@
+ 		break;
+ 	case StatisticsType::STRING_STATS:
++		// Equal truncated prefixes do not imply that the sort key is constant.
++		if (StringStats::GetMinType(stats) != StringStatsType::EXACT_STATS ||
++		    StringStats::GetMaxType(stats) != StringStatsType::EXACT_STATS) {
++			return false;
++		}
+ 		min = Value::BLOB_RAW(StringStats::Min(stats));
+ 		max = Value::BLOB_RAW(StringStats::Max(stats));

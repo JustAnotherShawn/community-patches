@@ -1,0 +1,33 @@
+# name: test/optimizer/partitioned_execution_prefix_order.test
+# description: Matching VARCHAR prefixes cannot establish a constant leading sort key (issue #30652)
+# group: [optimizer]
+
+statement ok
+SET threads = 1;
+
+# Only the last row has the smaller string. The first difference is at byte 13.
+statement ok
+CREATE TABLE sort_keys AS
+SELECT i::INTEGER AS b, IF(i = 4915199, 'aaaaaaaaaaaaAxxx', 'aaaaaaaaaaaaBxxx') AS a
+FROM range(4915200) t(i);
+
+# Check adjacent offsets with default optimizers. The expected IDs are independent of plan choice.
+query I
+SELECT b FROM sort_keys ORDER BY a, b LIMIT 1 OFFSET 34405;
+----
+34404
+
+query I
+SELECT b FROM sort_keys ORDER BY a, b LIMIT 1 OFFSET 34406;
+----
+34405
+
+# Exercise the full sort even if the TopN cost threshold changes.
+statement ok
+SET disabled_optimizers = 'top_n';
+
+query TI
+SELECT a, b FROM sort_keys ORDER BY a, b LIMIT 2;
+----
+aaaaaaaaaaaaAxxx	4915199
+aaaaaaaaaaaaBxxx	0

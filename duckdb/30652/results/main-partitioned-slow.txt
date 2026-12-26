@@ -1,0 +1,5 @@
+config: patterns=['test/optimizer/partitioned_execution.test_slow'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=1800.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 80s
+ran tests: 1 passed, 0 skipped in 80s

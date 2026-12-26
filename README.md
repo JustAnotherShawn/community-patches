@@ -7,3 +7,4 @@ Small experiments for open issues. Each folder links to the original report, cre
 | llama.cpp | [#35693](https://github.com/ggml-org/llama.cpp/issues/35693) | [Do CPU thread counts change Flash Attention results?](llama.cpp/35693/) |
 | llama.cpp | [#35870](https://github.com/ggml-org/llama.cpp/issues/35870) | [Replay CPU worker activity and test cross-entropy padding](llama.cpp/35870/) · [V3 tests and 64 vs 128 byte measurements](llama.cpp/35870/v3/) |
 | Godot | [#110724](https://github.com/godotengine/godot/issues/110724) | [Why a falling cube fills 2,048 Jolt job slots](godot/110724/) · [Offline replay](godot/110724/Godot-110724-Replay.html) |
+| DuckDB | [#30652](https://github.com/duckdb/duckdb/issues/30652) | [Why two adjacent pages can skip a row](duckdb/30652/) · [Test results](duckdb/30652/Verification.md) |

@@ -1,0 +1,10 @@
+rows 11796480 file_bytes 2371584
+binary plans 2000 ['split', 'whole']
+2000 median ms,peak MB,temp MB,spilled MB [[331.28, 223.65, 0.0, 0.0], [273.63, 290.82, 0.0, 0.0]]
+binary plans 350 ['split', 'whole']
+350 median ms,peak MB,temp MB,spilled MB [[396.84, 223.65, 0.0, 0.0], [278.52, 290.26, 0.0, 0.0]]
+binary plans 220 ['split', 'whole']
+220 median ms,peak MB,temp MB,spilled MB [[659.05, 219.98, 42.3, 303.04], [374.9, 219.94, 45.81, 76.55]]
+rows 11796480 file_bytes 2371584
+binary plans 260 ['split', 'whole']
+260 median ms,peak MB,temp MB,spilled MB [[473.64, 222.47, 42.65, 56.44], [334.13, 259.89, 56.12, 28.7]]

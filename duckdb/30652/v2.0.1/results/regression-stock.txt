@@ -1,0 +1,41 @@
+Filters: test/optimizer/partitioned_execution_truncated_keys.test
+
+[0/1] (0%): test/optimizer/partitioned_execution_truncated_keys.test
+1. test/optimizer/partitioned_execution_truncated_keys.test:18
+================================================================================
+Wrong result in query! (test/optimizer/partitioned_execution_truncated_keys.test:18)!
+================================================================================
+SELECT a, b FROM sort_keys ORDER BY a, b LIMIT 2;
+================================================================================
+Mismatch on row 1, column a(index 1)
+aaaaaaaaaaaaBxxx <> aaaaaaaaaaaaAxxx
+================================================================================
+Expected result:
+================================================================================
+aaaaaaaaaaaaAxxx	4999999
+aaaaaaaaaaaaBxxx	0
+
+================================================================================
+Actual result:
+================================================================================
+aaaaaaaaaaaaBxxx	0
+aaaaaaaaaaaaBxxx	1
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+unittest is a Catch v2.13.7 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+test/optimizer/partitioned_execution_truncated_keys.test
+-------------------------------------------------------------------------------
+test/sqlite/test_sqllogictest.cpp:47
+...............................................................................
+
+test/optimizer/partitioned_execution_truncated_keys.test:18: FAILED:
+
+
+[1/1] (100%): test/optimizer/partitioned_execution_truncated_keys.test took 1.559s
+===============================================================================
+test cases: 1 | 1 failed
+assertions: 4 | 3 passed | 1 failed

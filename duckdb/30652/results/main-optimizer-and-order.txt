@@ -1,0 +1,8 @@
+config: patterns=['test/optimizer/*.test', 'test/sql/order/*.test'], workers=2, retry=0, max_retries=4, batch_size=10, batch_timeout_seconds=1200.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 113s (1 partially skipped test)
+
+Partially skipped tests (1):
+mode skip "This optimization is currently disabled due to issues with rowgroup reordering": 1
+ran tests: 526 passed, 0 skipped (1 partially) in 113s

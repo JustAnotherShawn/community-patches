@@ -1,0 +1,31 @@
+config: patterns=['test/optimizer/partitioned_execution_prefix_order.test'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=600, fail_require_skip=False, timeout_policy=fail
+================================================================
+error: FAIL sql:test/optimizer/partitioned_execution_prefix_order.test
+test/optimizer/partitioned_execution_prefix_order.test:20
+    17  ----
+    18  34404
+    19
+  > 20  query I
+    21  SELECT b FROM sort_keys ORDER BY a, b LIMIT 1 OFFSET 34406;
+    22  ----
+    23  34405
+
+1. test/optimizer/partitioned_execution_prefix_order.test:20
+================================================================================
+Wrong result in query! (test/optimizer/partitioned_execution_prefix_order.test:20)!
+================================================================================
+SELECT b FROM sort_keys ORDER BY a, b LIMIT 1 OFFSET 34406;
+================================================================================
+Mismatch on row 1, column b(index 1)
+34406 <> 34405
+================================================================================
+Expected result:
+================================================================================
+34405
+
+================================================================================
+Actual result:
+================================================================================
+34406
+
+❌ ran tests: 0 passed, 1 failed, 0 skipped in 3s

@@ -1,0 +1,12 @@
+adjacent pages ['aaaaaaaaaaaaBxxx,33544', 'aaaaaaaaaaaaBxxx,33545']
+original first 5 ['aaaaaaaaaaaa0000000001,4999999', 'aaaaaaaaaaaa0000000002,4999998', 'aaaaaaaaaaaa0000000003,4999997', 'aaaaaaaaaaaa0000000004,4999996', 'aaaaaaaaaaaa0000000005,4999995']
+12 common bytes ordered 4792321 IDs, misplaced 0, first 4792320, last 4792319
+11 common bytes ordered 4792321 IDs, misplaced 0, first 4792320, last 4792319
+12 bytes vs longer ordered 4792321 IDs, misplaced 0, first 4792320, last 4792319
+shared UTF-8 ordered 4792321 IDs, misplaced 0, first 4792320, last 4792319
+numeric constant UNION
+short string constant unsplit
+12-byte constant unsplit
+16-byte constant unsplit
+different prefixes unsplit
+common prefixes unsplit

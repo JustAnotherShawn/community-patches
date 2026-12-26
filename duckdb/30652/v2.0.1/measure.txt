@@ -1,0 +1,10 @@
+original page [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[72.91, 55.14], [397.03, 246.53], [0.0, 0.0], [4792321.0, 4792321.0]] whole / default 0.756
+original full [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[137.13, 114.02], [349.22, 246.53], [0.0, 0.0], [4792321.0, 4792321.0]] whole / default 0.831
+tight page [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[164.15, 58.01], [299.93, 245.21], [108.31, 48.25], [4792321.0, 4792321.0]] whole / default 0.353
+tight full [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[241.23, 128.23], [299.93, 245.2], [107.38, 49.35], [4792321.0, 4792321.0]] whole / default 0.532
+two_workers page [{'whole'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[31.3, 31.68], [271.89, 271.89], [0.0, 0.0], [4792321.0, 4792321.0]] whole / default 1.012
+two_workers full [{'whole'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[64.62, 64.28], [271.89, 271.89], [0.0, 0.0], [4792321.0, 4792321.0]] whole / default 0.995
+large page [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[179.95, 135.76], [970.47, 603.04], [0.0, 0.0], [11796480.0, 11796480.0]] whole / default 0.754
+large full [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[340.86, 282.85], [535.87, 603.04], [0.0, 0.0], [11796480.0, 11796480.0]] whole / default 0.83
+reversed_groups page [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[796.18, 501.02], [970.47, 603.04], [0.0, 0.0], [11796480.0, 11796480.0]] whole / default 0.629
+reversed_groups full [{'split'}, {'whole'}] time ms, peak buffer MB, temp MB, rows [[969.21, 650.1], [535.87, 603.04], [0.0, 0.0], [11796480.0, 11796480.0]] whole / default 0.671

@@ -1,0 +1,36 @@
+=== config run: test/configs/verify_stats.json ===
+config: test_config=test/configs/verify_stats.json, test_flags=--test-config test/configs/verify_stats.json, patterns=['test/optimizer/partitioned_execution_prefix_order.test'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=600.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 7s
+ran tests: 1 passed, 0 skipped in 7s
+=== config run: test/configs/force_external.json ===
+config: test_config=test/configs/force_external.json, test_flags=--test-config test/configs/force_external.json, patterns=['test/optimizer/partitioned_execution_prefix_order.test'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=600.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 5s
+ran tests: 1 passed, 0 skipped in 5s
+=== config run: test/configs/force_storage_restart.json ===
+config: test_config=test/configs/force_storage_restart.json, test_flags=--test-config test/configs/force_storage_restart.json, patterns=['test/optimizer/partitioned_execution_prefix_order.test'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=600.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 7s
+ran tests: 1 passed, 0 skipped in 7s
+=== config run: test/configs/compressed_in_memory.json ===
+config: test_config=test/configs/compressed_in_memory.json, test_flags=--test-config test/configs/compressed_in_memory.json, patterns=['test/optimizer/partitioned_execution_prefix_order.test'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=600.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 8s
+ran tests: 1 passed, 0 skipped in 8s
+=== config run: test/configs/latest_storage.json ===
+config: test_config=test/configs/latest_storage.json, test_flags=--test-config test/configs/latest_storage.json, patterns=['test/optimizer/partitioned_execution_prefix_order.test'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=600.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 8s
+ran tests: 1 passed, 0 skipped in 8s
+=== config run: test/configs/block_size_16kB.json ===
+config: test_config=test/configs/block_size_16kB.json, test_flags=--test-config test/configs/block_size_16kB.json, patterns=['test/optimizer/partitioned_execution_prefix_order.test'], workers=1, retry=0, max_retries=4, batch_size=1, batch_timeout_seconds=600.0, fail_require_skip=False, timeout_policy=fail
+.................................................. [ 50%]
+.................................................. [100%]
+all tests passed in 6s
+ran tests: 1 passed, 0 skipped in 6s
