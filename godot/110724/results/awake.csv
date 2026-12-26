@@ -1,0 +1,9 @@
+build,sleep_allowed,ticks,warn,worst_tick,worst_us,created_at_step_120,worker_calls_at_step_120,full_step
+stock,true,142,0,1,33353,,,
+patched,true,142,0,1,33388,,,
+trace-stock,true,142,0,1,33377,1460,0,
+trace-patched,true,142,0,1,33769,1460,0,
+stock,false,150,1,103,477571,,,
+patched,false,142,0,1,33348,,,
+trace-stock,false,150,1,103,474310,2400,2400,103
+trace-patched,false,142,0,1,33381,2400,0,

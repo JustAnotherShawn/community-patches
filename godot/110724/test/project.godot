@@ -1,0 +1,9 @@
+config_version=5
+[application]
+config/name="Jolt Slot Probe"
+run/main_scene="res://bodies.tscn"
+[physics]
+3d/physics_engine="Jolt Physics"
+common/physics_ticks_per_second=480
+[threading]
+worker_pool/max_threads=2
