@@ -1,8 +1,12 @@
 # PyTorch #210684 · Which attention result is closer?
 
-**M4 Pro follow-up** · [Run compare_words.py](compare_words.py) to check whether the affected outputs contain FP16 bit patterns in a BF16 tensor. The original [compare.py](compare.py) and [M5 results](m5.json) are unchanged.
+**Does the error move with the width of V?** [Five-shape test and M5 results](WIDTHS.md) · [Get width_words.py](width_words.py)
 
-Thanks to [qwopqwop200](https://github.com/pytorch/pytorch/issues/210684) for the two original cases and proposed reciprocal workaround. This independent check runs stock PyTorch. It compares eager and compiled output against a third calculation using the **same** BF16 inputs copied to the CPU and widened to FP64.
+Thanks to [qwopqwop200](https://github.com/pytorch/pytorch/issues/210684#issuecomment-8116591077) for running [compare_words.py](compare_words.py) on the M4 Pro. All 384 wrong words on each width-80 control matched the FP16 encoding of the expected value, in columns 48–50. The reciprocal workaround cleared both controls. On our M5, all 34 shapes passed with the original division. The width-88 prediction of columns 56–58 still needs a check on the affected Mac.
+
+## Original comparison
+
+The [original cases and proposed reciprocal workaround](https://github.com/pytorch/pytorch/issues/210684) are from qwopqwop200. Our [initial check](compare.py) runs stock PyTorch. It compares eager and compiled output against a third calculation using the **same** BF16 inputs copied to the CPU and widened to FP64.
 
 ## Check the output bits on the affected Mac
 
@@ -24,7 +28,7 @@ python3 compare_words.py
 
 The script repeats the three original cases and adds `ones80` last. Both controls use zero Q and K and repeat V across keys. Every output should equal its corresponding V. For `ones80`, the expected BF16 word is `0x3f80` (1.0). The FP16 word for 1.0 is `0x3c00`, which reads as 0.0078125 in BF16.
 
-Please share the **`words` objects for `constant80` and `ones80`** from the last two JSON lines. Each covers 10,240 compiled outputs. The script views their storage as 16-bit integers on the CPU. For each differing column it reports `[BF16 mismatches, exact FP16 matches among those mismatches]`, summed across both heads and all rows. An empty column map means all words matched the expected BF16 bits. The zero in the ramp has identical bits in both formats, which is one reason for adding the all-ones control.
+The last two JSON lines include **`words` objects for `constant80` and `ones80`**. Each covers 10,240 compiled outputs. The script views their storage as 16-bit integers on the CPU. For each differing column it reports `[BF16 mismatches, exact FP16 matches among those mismatches]`, summed across both heads and all rows. An empty column map means all words matched the expected BF16 bits. The zero in the ramp has identical bits in both formats, which is one reason for adding the all-ones control.
 
 ## Original comparison on a Mac
 

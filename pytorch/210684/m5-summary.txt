@@ -1,0 +1,37 @@
+QK V mask kernel writeback | all-ones, column tags, optional original ramp
+80 80 causal mma divide clean | clean | clean
+96 96 plain mma divide clean | clean
+96 80 causal mma divide clean | clean
+96 88 causal mma divide clean | clean
+96 96 causal mma divide clean | clean
+128 64 causal mma divide clean | clean
+128 72 causal mma divide clean | clean
+128 80 causal mma divide clean | clean
+128 88 causal mma divide clean | clean
+128 96 causal mma divide clean | clean
+128 104 causal mma divide clean | clean
+128 112 causal mma divide clean | clean
+128 120 causal mma divide clean | clean
+128 128 causal mma divide clean | clean
+64 80 causal mma divide clean | clean
+80 96 causal mma divide clean | clean
+95 80 causal other divide clean | clean
+95 96 causal other divide clean | clean
+128 64 plain mma divide clean | clean
+128 72 plain mma divide clean | clean
+128 80 plain mma divide clean | clean
+128 88 plain mma divide clean | clean
+128 96 plain mma divide clean | clean
+128 104 plain mma divide clean | clean
+128 112 plain mma divide clean | clean
+128 120 plain mma divide clean | clean
+128 128 plain mma divide clean | clean
+64 80 plain mma divide clean | clean
+80 80 plain mma divide clean | clean
+80 96 plain mma divide clean | clean
+96 80 plain mma divide clean | clean
+96 88 plain mma divide clean | clean
+95 80 plain other divide clean | clean
+95 96 plain other divide clean | clean
+shapes=34, controls=69, first-pass words=808960, wrong=0, fp16_hits=0, changed_on_repeat=0
+controls {'clean': 69} kernels {('mma', 'divide'): 30, ('other', 'divide'): 4}
