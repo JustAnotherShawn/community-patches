@@ -1,10 +1,10 @@
 # PyTorch #210684 · Which attention result is closer?
 
-**[Run the one-file Metal check](METAL.md)** · [M5 report](m5-metal.txt) · [M4 Pro and M5 width results](WIDTHS.md)
+**[Stride patch, the reporter’s reciprocal workaround and 29 new predictions](patches/)** · [M4 Pro report](https://github.com/pytorch/pytorch/issues/210684#issuecomment-8118660492) · [M5 report](m5-metal.txt)
 
-Thanks to [qwopqwop200](https://github.com/pytorch/pytorch/issues/210684#issuecomment-8117262831) for testing our prediction on the M4 Pro. Width 88 was clean. Width 96 had nine affected columns without masking and seven with a causal mask. Every wrong word on the two controls matched the expected value’s FP16 bits.
+Thanks to qwopqwop200 for running the [one-file Metal comparison](METAL.md). Outside the original five calibration cases, all six failing shapes, 23 clean shapes and 42 affected shape–column pairs matched our [saved predictions](patches/comparison.csv). Native Metal reproduced the failure even with the PyTorch headers removed.
 
-The new check compares stock Inductor, direct MPS and native Metal in one run, including the reporter’s reciprocal workaround. The older scripts below document how we got here.
+The reporter’s reciprocal workaround passed every replay control. Our separate [stride patch](patches/known-stride.patch) retains division and needs an affected M4 Pro run. The earlier [width checks](WIDTHS.md) and original investigation follow.
 
 ## Original comparison
 

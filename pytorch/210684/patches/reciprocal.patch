@@ -1,0 +1,48 @@
+--- a/torch/_inductor/codegen/metal_flex_attention_template.py
++++ b/torch/_inductor/codegen/metal_flex_attention_template.py
+@@ -382,6 +382,13 @@
+     )
+ 
+ 
++def _output_normalization(metal_dtype: str) -> tuple[str, str]:
++    # qwopqwop200's BF16 workaround for #210684. Keep the guard before the reciprocal.
++    if metal_dtype == "bfloat":
++        return "        const float inv_row_sum = 1.0f / row_sum;\n", "o_acc[d] * inv_row_sum"
++    return "", "o_acc[d] / row_sum"
++
++
+ def _generate_mma_shader(
+     metal_dtype,
+     d_qk,
+@@ -584,12 +591,13 @@
+     }}
+ """
+ 
++    setup, value = _output_normalization(metal_dtype)
+     shader += f"""
+     if (active) {{
+ {lse_write_code}{max_write_code}        if (row_sum == 0.0f) row_sum = 1.0f;
+-        long out_base = b_idx * stride_oz + h_idx * stride_oh + (long)m_idx * stride_om;
++{setup}        long out_base = b_idx * stride_oz + h_idx * stride_oh + (long)m_idx * stride_om;
+         for (int d = 0; d < D_V; d++)
+-            out[out_base + (long)d * stride_ok] = {metal_dtype}(o_acc[d] / row_sum);
++            out[out_base + (long)d * stride_ok] = {metal_dtype}({value});
+     }}
+ }}
+ """
+@@ -951,12 +959,13 @@
+     }}
+ """
+ 
++    setup, value = _output_normalization(metal_dtype)
+     shader += f"""
+     if (active) {{
+ {lse_write_code}{max_write_code}        if (row_sum == 0.0f) row_sum = 1.0f;
+-        long out_base = b_idx * stride_oz + h_idx * stride_oh + (long)m_idx * stride_om;
++{setup}        long out_base = b_idx * stride_oz + h_idx * stride_oh + (long)m_idx * stride_om;
+         for (int d = 0; d < D_V; d++) {{
+-            out[out_base + (long)d * stride_ok] = {metal_dtype}(o_acc[d] / row_sum);
++            out[out_base + (long)d * stride_ok] = {metal_dtype}({value});
+         }}
+     }}
+ }}

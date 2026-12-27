@@ -1,0 +1,71 @@
+--- a/torch/_inductor/codegen/metal_flex_attention_template.py
++++ b/torch/_inductor/codegen/metal_flex_attention_template.py
+@@ -401,6 +401,7 @@
+     lse_write_code="",
+     max_param="",
+     max_write_code="",
++    unit_output_stride=False,
+ ):
+     """Generate Metal shader using simdgroup_matrix for Q@K^T."""
+ 
+@@ -584,12 +585,18 @@
+     }}
+ """
+ 
++    # Avoid a dynamic store stride in the unrolled BF16 epilogue (issue #210684).
++    # Specialize only when the output layout proves adjacent columns.
++    column_offset = "(long)d * stride_ok"
++    if unit_output_stride and metal_dtype == "bfloat":
++        column_offset = "(long)d"
++
+     shader += f"""
+     if (active) {{
+ {lse_write_code}{max_write_code}        if (row_sum == 0.0f) row_sum = 1.0f;
+         long out_base = b_idx * stride_oz + h_idx * stride_oh + (long)m_idx * stride_om;
+         for (int d = 0; d < D_V; d++)
+-            out[out_base + (long)d * stride_ok] = {metal_dtype}(o_acc[d] / row_sum);
++            out[out_base + {column_offset}] = {metal_dtype}(o_acc[d] / row_sum);
+     }}
+ }}
+ """
+@@ -610,6 +617,7 @@
+     write_lse: bool = False,
+     write_max: bool = False,
+     captures_fit_int32: bool = True,
++    unit_output_stride: bool = False,
+ ) -> str:
+     """Generate the complete Metal shader source for flex attention.
+ 
+@@ -800,6 +808,7 @@
+             lse_write_code=lse_write_code,
+             max_param=max_param,
+             max_write_code=max_write_code,
++            unit_output_stride=unit_output_stride,
+         )
+ 
+     # Fallback: per-thread dot product with cooperative K/V tiling.
+--- a/torch/_inductor/kernel/flex/flex_mps.py
++++ b/torch/_inductor/kernel/flex/flex_mps.py
+@@ -161,6 +161,8 @@
+         for cap in all_scalars:
+             sizevars.check_leq(cap, int32_max)
+ 
++    out_size = [B, Hq, seq_len_q, v_head_dim]
++    out_strides = infer_dense_strides(out_size, query.get_stride())
+     shader_source = _generate_metal_shader(
+         dtype=dtype,
+         d_qk=d_qk,
+@@ -175,10 +177,9 @@
+         write_lse=write_lse,
+         write_max=write_max,
+         captures_fit_int32=captures_fit_int32,
+-    )
+-
+-    out_size = [B, Hq, seq_len_q, v_head_dim]
+-    out_strides = infer_dense_strides(out_size, query.get_stride())
++        unit_output_stride=out_strides[-1] == 1,
++    )
++
+     layout = FixedLayout(
+         query.get_device(),
+         dtype,

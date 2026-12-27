@@ -1,0 +1,35 @@
+set,D_QK,D_V,causal,forecast,M4 Inductor,M4 MPS,M5 Inductor
+new,64,80,0,clean,clean,clean,clean
+new,64,80,1,48 49 50,48 49 50,48 49 50,clean
+new,80,80,0,clean,clean,clean,clean
+calibration,80,80,1,48 49 50,48 49 50,48 49 50,clean
+new,80,96,0,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,clean
+new,80,96,1,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,clean
+new,95,80,0,clean,clean,clean,clean
+new,95,80,1,clean,clean,clean,clean
+new,95,96,0,clean,clean,clean,clean
+new,95,96,1,clean,clean,clean,clean
+new,96,80,0,clean,clean,clean,clean
+calibration,96,80,1,48 49 50,48 49 50,48 49 50,clean
+new,96,88,0,clean,clean,clean,clean
+calibration,96,88,1,clean,clean,clean,clean
+calibration,96,96,0,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,clean
+calibration,96,96,1,64 65 66 67 70 71 72,64 65 66 67 70 71 72,64 65 66 67 70 71 72,clean
+new,128,64,0,clean,clean,clean,clean
+new,128,64,1,clean,clean,clean,clean
+new,128,72,0,clean,clean,clean,clean
+new,128,72,1,clean,clean,clean,clean
+new,128,80,0,clean,clean,clean,clean
+new,128,80,1,48 49 50,48 49 50,48 49 50,clean
+new,128,88,0,clean,clean,clean,clean
+new,128,88,1,clean,clean,clean,clean
+new,128,96,0,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,clean
+new,128,96,1,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,64 65 66 67 68 69 70 71 72,clean
+new,128,104,0,clean,clean,clean,clean
+new,128,104,1,clean,clean,clean,clean
+new,128,112,0,clean,clean,clean,clean
+new,128,112,1,clean,clean,clean,clean
+new,128,120,0,clean,clean,clean,clean
+new,128,120,1,clean,clean,clean,clean
+new,128,128,0,clean,clean,clean,clean
+new,128,128,1,clean,clean,clean,clean
