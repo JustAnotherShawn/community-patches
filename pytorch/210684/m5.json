@@ -1,0 +1,145 @@
+{
+  "environment": {
+    "torch": "2.17.0.dev20261221",
+    "revision": "3b56baf4372ea6e955b5fd98ab75a4f7b1e15117",
+    "macOS": "27.0",
+    "arch": "arm64",
+    "python": "3.12.16",
+    "seed": 0,
+    "fast_math_env_is_1": false,
+    "fallback_env_is_1": false
+  },
+  "cases": [
+    {
+      "case": "plain96",
+      "qkv_sha256": "cf8431f16b2b490e788da48861c6fcc11c2e6ba9542ffaff4297c9b95eb7a514",
+      "nonfinite": {
+        "eager": 0,
+        "compiled": 0,
+        "cpu64": 0
+      },
+      "compiled_vs_eager": {
+        "max_abs": 0.00390625,
+        "head_row_col": [
+          0,
+          1,
+          14
+        ],
+        "eager": -0.703125,
+        "compiled": -0.70703125,
+        "cpu64": -0.7056242764612817
+      },
+      "compiled_vs_cpu64": {
+        "max_abs": 0.0019500585888413413,
+        "head_row_col": [
+          0,
+          58,
+          14
+        ],
+        "eager": -0.5546875,
+        "compiled": -0.5546875,
+        "cpu64": -0.5566375585888413
+      },
+      "eager_vs_cpu64": {
+        "max_abs": 0.0032530322069974638,
+        "head_row_col": [
+          1,
+          4,
+          10
+        ],
+        "eager": 0.765625,
+        "compiled": 0.76171875,
+        "cpu64": 0.7623719677930025
+      }
+    },
+    {
+      "case": "causal80",
+      "qkv_sha256": "e4a8c7d8a314815ce90a72fe5de306a91cd87e934b01364207d1f3c6a41ba596",
+      "nonfinite": {
+        "eager": 0,
+        "compiled": 0,
+        "cpu64": 0
+      },
+      "compiled_vs_eager": {
+        "max_abs": 0.0078125,
+        "head_row_col": [
+          0,
+          1,
+          47
+        ],
+        "eager": 1.5625,
+        "compiled": 1.5703125,
+        "cpu64": 1.5683318985599968
+      },
+      "compiled_vs_cpu64": {
+        "max_abs": 0.00383749137729672,
+        "head_row_col": [
+          1,
+          4,
+          51
+        ],
+        "eager": 1.9921875,
+        "compiled": 2.0,
+        "cpu64": 1.9961625086227033
+      },
+      "eager_vs_cpu64": {
+        "max_abs": 0.0066882634235698735,
+        "head_row_col": [
+          0,
+          4,
+          51
+        ],
+        "eager": 1.75,
+        "compiled": 1.7421875,
+        "cpu64": 1.7433117365764301
+      }
+    },
+    {
+      "case": "constant80",
+      "qkv_sha256": "0afae3c06d1aef11bcc9fe1f3920fc37326084fbee3acd194cac8e6b5a025cd4",
+      "nonfinite": {
+        "eager": 0,
+        "compiled": 0,
+        "cpu64": 0
+      },
+      "compiled_vs_eager": {
+        "max_abs": 0.0078125,
+        "head_row_col": [
+          0,
+          14,
+          0
+        ],
+        "eager": -1.2578125,
+        "compiled": -1.25,
+        "cpu64": -1.2499999999999998
+      },
+      "compiled_vs_cpu64": {
+        "max_abs": 1.7763568394002505e-15,
+        "head_row_col": [
+          0,
+          60,
+          5
+        ],
+        "eager": -1.09375,
+        "compiled": -1.09375,
+        "cpu64": -1.0937500000000018
+      },
+      "eager_vs_cpu64": {
+        "max_abs": 0.007812500000001332,
+        "head_row_col": [
+          0,
+          59,
+          1
+        ],
+        "eager": -1.2265625,
+        "compiled": -1.21875,
+        "cpu64": -1.2187499999999987
+      },
+      "vs_exact_V": {
+        "eager": 0.0078125,
+        "compiled": 0.0,
+        "cpu64": 1.7763568394002505e-15
+      }
+    }
+  ]
+}

@@ -8,3 +8,4 @@ Small experiments for open issues. Each folder links to the original report, cre
 | llama.cpp | [#35870](https://github.com/ggml-org/llama.cpp/issues/35870) | [Replay CPU worker activity and test cross-entropy padding](llama.cpp/35870/) · [V3 tests and 64 vs 128 byte measurements](llama.cpp/35870/v3/) |
 | Godot | [#110724](https://github.com/godotengine/godot/issues/110724) | [Why a falling cube fills 2,048 Jolt job slots](godot/110724/) · [Offline replay](godot/110724/Godot-110724-Replay.html) |
 | DuckDB | [#30652](https://github.com/duckdb/duckdb/issues/30652) | [Why two adjacent pages can skip a row](duckdb/30652/) · [Test results](duckdb/30652/Verification.md) |
+| PyTorch | [#210684](https://github.com/pytorch/pytorch/issues/210684) | [When two attention results differ, which is closer?](pytorch/210684/) · [MPS and CPU test](pytorch/210684/compare.py) |
