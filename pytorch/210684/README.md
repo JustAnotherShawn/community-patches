@@ -43,4 +43,4 @@ That prediction matched the signed outputs at head 0, row 59, column 1. Eager ga
 
 This accounts for a small difference in the control. It leaves the much larger reported error open. An FP64 comparison at the failing M4 Pro coordinate would help isolate it.
 
-Assisted by OpenAI Codex with test design, implementation, analysis and documentation.
+Assisted by OpenAI Codex
