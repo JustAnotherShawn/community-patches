@@ -1,0 +1,33 @@
+--- a/src/order.cpp
++++ b/src/order.cpp
+@@ -1620,6 +1620,16 @@
+ 		// build a new structure or line of structures
+ 		ASSERT_OR_RETURN(, psDroid->isConstructionDroid(), "%s cannot construct things!", objInfo(psDroid));
+ 		ASSERT_OR_RETURN(, psOrder->psStats != nullptr, "invalid structure stats pointer");
++		// A duplicate may already be in flight when construction starts. Reissuing
++		// it here resets the action and can leave the new foundation unworked.
++		if (psOrder->type == DORDER_BUILD && psDroid->order.type == DORDER_BUILD
++		    && psDroid->order.psStats == psOrder->psStats && psDroid->order.pos == psOrder->pos
++		    && psDroid->order.direction == psOrder->direction
++		    && psDroid->order.psObj != nullptr && !psDroid->order.psObj->died
++		    && (psDroid->action == DACTION_BUILD || psDroid->action == DACTION_BUILDWANDER))
++		{
++			break;
++		}
+ 		psDroid->order = *psOrder;
+ 		ASSERT_OR_RETURN(, !psDroid->order.psStats || psDroid->order.psStats->type != REF_DEMOLISH, "Cannot build demolition");
+ 		actionDroid(psDroid, DACTION_BUILD, psOrder->pos.x, psOrder->pos.y);
+--- a/src/wzapi.cpp
++++ b/src/wzapi.cpp
+@@ -514,11 +514,6 @@
+ 
+ 	uint16_t direction = scriptDirectionToAngle(_direction.value_or(0.f));
+ 
+-	DROID_ORDER_DATA *droidOrder = &psDroid->order;
+-	if (droidOrder->type == order && psDroid->actionPos.x == world_coord(x) && psDroid->actionPos.y == world_coord(y))
+-	{
+-		return true;
+-	}
+ 	orderDroidStatsLocDir(psDroid, (DROID_ORDER)order, psStats, world_coord(x) + TILE_UNITS / 2, world_coord(y) + TILE_UNITS / 2, direction, ModeQueue);
+ 	return true;
+ }

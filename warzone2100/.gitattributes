@@ -1,0 +1,2 @@
+# Unified diffs prefix unchanged lines with a space, including tab-indented and empty lines.
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof

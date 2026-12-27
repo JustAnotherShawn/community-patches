@@ -1,0 +1,29 @@
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -2214,8 +2214,9 @@
+ 		Vector2i pos = open.back();
+ 		open.pop_back();
+ 
+-		// Add accessible neighbouring tiles to the open list
+-		for (int i = 0; i < NUM_DIR; ++i)
++		// A* cannot cut corners. Every legal diagonal already has a route via
++		// cardinal neighbours (the even indices in aDirOffset).
++		for (int i = 0; i < NUM_DIR; i += 2)
+ 		{
+ 			// rely on the fact that all border tiles are inaccessible to avoid checking explicitly
+ 			Vector2i npos = pos + aDirOffset[i];
+@@ -2251,10 +2252,10 @@
+ 		}
+ 	}
+ 
+-	/* Iterate over the whole map, looking for unset continents */
+-	for (y = 1; y < mapState.height - 2; y++)
+-	{
+-		for (x = 1; x < mapState.width - 2; x++)
++	// Seed the same interior tiles that mapFloodFill can visit, including isolated edge tiles.
++	for (y = 1; y < mapState.height - 1; y++)
++	{
++		for (x = 1; x < mapState.width - 1; x++)
+ 		{
+ 			MAPTILE *psTile = mapTile(mapState, x, y);
+ 

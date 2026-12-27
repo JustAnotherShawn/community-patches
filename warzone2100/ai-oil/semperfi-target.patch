@@ -1,0 +1,28 @@
+--- a/data/mp/multiplay/skirmish/semperfi_includes/build.js
++++ b/data/mp/multiplay/skirmish/semperfi_includes/build.js
+@@ -243,14 +243,14 @@
+ 	const UNSAFE_AREA_RANGE = 7;
+ 	const droids = enumGroup(oilBuilders);
+ 	const oils = enumFeature(ALL_PLAYERS, OIL_RES_STAT).sort(sortByDistToBase); // grab closer oils first;
+-	let bestDroid = null;
+-	let bestDist = 99999;
+ 	let success = false;
+ 	//log("looking for oil... " + oils.length + " available");
+ 
+ 	for (let i = 0, oilLen = oils.length; i < oilLen; ++i)
+ 	{
+ 		const oil = oils[i];
++		let bestDroid = null;
++		let bestDist = 99999;
+ 
+ 		for (let j = 0, drLen = droids.length; j < drLen; ++j)
+ 		{
+@@ -276,8 +276,6 @@
+ 		{
+ 			bestDroid.busy = true;
+ 			orderDroidBuild(bestDroid, DORDER_BUILD, DERRICK_STAT, oil.x, oil.y);
+-			bestDist = 99999;
+-			bestDroid = null;
+ 			success = true;
+ 		}
+ 	}

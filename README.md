@@ -9,3 +9,4 @@ Small experiments for open issues. Each folder links to the original report, cre
 | Godot | [#110724](https://github.com/godotengine/godot/issues/110724) | [Why a falling cube fills 2,048 Jolt job slots](godot/110724/) · [Offline replay](godot/110724/Godot-110724-Replay.html) |
 | DuckDB | [#30652](https://github.com/duckdb/duckdb/issues/30652) | [Why two adjacent pages can skip a row](duckdb/30652/) · [Test results](duckdb/30652/Verification.md) |
 | PyTorch | [#210684](https://github.com/pytorch/pytorch/issues/210684) | [When two attention results differ, which is closer?](pytorch/210684/) · [MPS and CPU test](pytorch/210684/compare.py) |
+| Warzone 2100 | [#4957](https://github.com/Warzone2100/warzone2100/issues/4957) | [Can trucks reach the oil?](warzone2100/4957/) · [Claiming and building](warzone2100/build-orders/) · [AI oil selection](warzone2100/ai-oil/) · [All patches](warzone2100/) |

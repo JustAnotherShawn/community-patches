@@ -1,0 +1,11 @@
+--- a/src/action.cpp
++++ b/src/action.cpp
+@@ -2509,6 +2509,8 @@
+ 		psDroid->action = DACTION_MOVETOBUILD;
+ 		psDroid->actionPos.x = psAction->x;
+ 		psDroid->actionPos.y = psAction->y;
++		// Do not let the previous foundation dying cancel this new build action.
++		setDroidActionTarget(psDroid, psAction->psObj, 0);
+ 		// Move a droid in a tile if it has never been moved before
+ 		if (psDroid->actionPos == psDroid->pos.xy())
+ 		{

@@ -1,0 +1,16 @@
+{
+  "challenge": {
+    "name": "Roughness reachability test",
+    "map": "Roughness",
+    "maxPlayers": 2,
+    "techLevel": 1,
+    "powerLevel": 1,
+    "bases": 1,
+    "scavengers": 0,
+    "alliances": 0,
+    "version": 2
+  },
+  "scripts": { "extra": "reach4957.js" },
+  "player_0": { "team": 0, "position": 0, "ai": "reach4957.js" },
+  "player_1": { "team": 1, "position": 1, "ai": "reach4957.js", "difficulty": "Medium" }
+}

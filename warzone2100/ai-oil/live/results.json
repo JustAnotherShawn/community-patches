@@ -1,0 +1,167 @@
+[
+  {
+    "variant": "stock",
+    "dispatch": "cobra",
+    "reachable_pairs": 4,
+    "cooldown_keys": [
+      "oil4096"
+    ],
+    "orders": [
+      [
+        160003,
+        4,
+        8,
+        true
+      ]
+    ],
+    "built": [
+      [
+        4,
+        8
+      ]
+    ]
+  },
+  {
+    "variant": "patched",
+    "dispatch": "cobra",
+    "reachable_pairs": 4,
+    "cooldown_keys": [
+      "oil1028",
+      "oil520"
+    ],
+    "orders": [
+      [
+        160003,
+        4,
+        8,
+        true
+      ],
+      [
+        160001,
+        8,
+        4,
+        true
+      ]
+    ],
+    "built": [
+      [
+        4,
+        8
+      ],
+      [
+        8,
+        4
+      ]
+    ]
+  },
+  {
+    "variant": "stock",
+    "dispatch": "nexus",
+    "reachable_pairs": 4,
+    "cooldown_keys": [
+      "oil4096"
+    ],
+    "orders": [
+      [
+        160003,
+        4,
+        8,
+        true
+      ]
+    ],
+    "built": [
+      [
+        4,
+        8
+      ]
+    ]
+  },
+  {
+    "variant": "patched",
+    "dispatch": "nexus",
+    "reachable_pairs": 4,
+    "cooldown_keys": [
+      "oil1028",
+      "oil520"
+    ],
+    "orders": [
+      [
+        160003,
+        4,
+        8,
+        true
+      ],
+      [
+        160001,
+        8,
+        4,
+        true
+      ]
+    ],
+    "built": [
+      [
+        4,
+        8
+      ],
+      [
+        8,
+        4
+      ]
+    ]
+  },
+  {
+    "variant": "stock",
+    "dispatch": "semperfi",
+    "reachable_pairs": 4,
+    "cooldown_keys": [
+      "oil4096"
+    ],
+    "orders": [
+      [
+        160003,
+        4,
+        8,
+        true
+      ]
+    ],
+    "built": [
+      [
+        4,
+        8
+      ]
+    ]
+  },
+  {
+    "variant": "patched",
+    "dispatch": "semperfi",
+    "reachable_pairs": 4,
+    "cooldown_keys": [
+      "oil1028",
+      "oil520"
+    ],
+    "orders": [
+      [
+        160003,
+        4,
+        8,
+        true
+      ],
+      [
+        160001,
+        8,
+        4,
+        true
+      ]
+    ],
+    "built": [
+      [
+        4,
+        8
+      ],
+      [
+        8,
+        4
+      ]
+    ]
+  }
+]

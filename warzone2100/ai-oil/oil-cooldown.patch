@@ -1,0 +1,33 @@
+--- a/data/mp/multiplay/skirmish/cobra_includes/build.js
++++ b/data/mp/multiplay/skirmish/cobra_includes/build.js
+@@ -510,7 +510,7 @@
+ 			}
+ 		}
+ 
+-		if (bestDroid && !stopExecution("oil" + _oil.y * mapWidth * _oil.x, 50000))
++		if (bestDroid && !stopExecution("oil" + (_oil.y * mapWidth + _oil.x), 50000))
+ 		{
+ 			orderDroidBuild(bestDroid, DORDER_BUILD, _STRUCTURES.derrick, _oil.x, _oil.y);
+ 			return;
+--- a/data/mp/multiplay/skirmish/nexus_includes/build.js
++++ b/data/mp/multiplay/skirmish/nexus_includes/build.js
+@@ -322,7 +322,7 @@
+ 		}
+ 
+ 		//TODO: unthrottle once we can access a blueprint location OR where the droid is ordered to go
+-		if (bestDroid && !throttleThis("oil" + targetOil.y * mapWidth * targetOil.x, secondsToMilliseconds(50)))
++		if (bestDroid && !throttleThis("oil" + (targetOil.y * mapWidth + targetOil.x), secondsToMilliseconds(50)))
+ 		{
+ 			bestDroid.busy = true;
+ 			numBusy += 1;
+--- a/data/mp/multiplay/skirmish/semperfi_includes/build.js
++++ b/data/mp/multiplay/skirmish/semperfi_includes/build.js
+@@ -272,7 +272,7 @@
+ 			}
+ 		}
+ 
+-		if (bestDroid && !ThrottleThis("oil" + oil.y * mapWidth * oil.x, 50000))
++		if (bestDroid && !ThrottleThis("oil" + (oil.y * mapWidth + oil.x), 50000))
+ 		{
+ 			bestDroid.busy = true;
+ 			orderDroidBuild(bestDroid, DORDER_BUILD, DERRICK_STAT, oil.x, oil.y);
