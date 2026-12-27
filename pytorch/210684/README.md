@@ -1,8 +1,10 @@
 # PyTorch #210684 · Which attention result is closer?
 
-**Does the error move with the width of V?** [Five-shape test and M5 results](WIDTHS.md) · [Get width_words.py](width_words.py)
+**[Run the one-file Metal check](METAL.md)** · [M5 report](m5-metal.txt) · [M4 Pro and M5 width results](WIDTHS.md)
 
-Thanks to [qwopqwop200](https://github.com/pytorch/pytorch/issues/210684#issuecomment-8116591077) for running [compare_words.py](compare_words.py) on the M4 Pro. All 384 wrong words on each width-80 control matched the FP16 encoding of the expected value, in columns 48–50. The reciprocal workaround cleared both controls. On our M5, all 34 shapes passed with the original division. The width-88 prediction of columns 56–58 still needs a check on the affected Mac.
+Thanks to [qwopqwop200](https://github.com/pytorch/pytorch/issues/210684#issuecomment-8117262831) for testing our prediction on the M4 Pro. Width 88 was clean. Width 96 had nine affected columns without masking and seven with a causal mask. Every wrong word on the two controls matched the expected value’s FP16 bits.
+
+The new check compares stock Inductor, direct MPS and native Metal in one run, including the reporter’s reciprocal workaround. The older scripts below document how we got here.
 
 ## Original comparison
 
