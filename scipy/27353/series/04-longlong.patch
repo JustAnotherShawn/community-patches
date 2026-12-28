@@ -1,0 +1,36 @@
+diff --git a/scipy/ndimage/src/ni_filters.c b/scipy/ndimage/src/ni_filters.c
+index 1501740..6212cd5 100644
+--- a/scipy/ndimage/src/ni_filters.c
++++ b/scipy/ndimage/src/ni_filters.c
+@@ -641,7 +641,8 @@ NI_UniformFilter1D(PyArrayObject *input, npy_intp filter_size,
+     /* A one-sample window is an identity. Preserve 64-bit integers
+      * before converting to the double line buffers. */
+     if (filter_size == 1 && PyArray_ISINTEGER(input) &&
+-            PyArray_ITEMSIZE(input) == 8 && PyArray_TYPE(input) == PyArray_TYPE(output)) {
++            PyArray_ITEMSIZE(input) == 8 &&
++            PyArray_EquivTypenums(PyArray_TYPE(input), PyArray_TYPE(output))) {
+         return PyArray_CopyInto(output, input) == 0;
+     }
+ 
+diff --git a/scipy/ndimage/tests/test_filters.py b/scipy/ndimage/tests/test_filters.py
+index 792d00f..6b9e11c 100644
+--- a/scipy/ndimage/tests/test_filters.py
++++ b/scipy/ndimage/tests/test_filters.py
+@@ -3105,7 +3105,8 @@ def test_uniform_filter1d_large_integers(dtype):
+     assert_array_equal(out[2:], [2, 3, 11 / 3])
+ 
+ 
+-@pytest.mark.parametrize("dtype", [np.int64, np.uint64, ">i8", ">u8"])
++@pytest.mark.parametrize("dtype", [np.int64, np.uint64, ">i8", ">u8",
++                                   np.longlong, np.ulonglong])
+ def test_uniform_filter1d_size_one_integers(dtype):
+     # A double line buffer would drop the low bits even without any summation.
+     limit = np.iinfo(dtype)
+@@ -3114,5 +3115,7 @@ def test_uniform_filter1d_size_one_integers(dtype):
+     out = np.empty_like(a)
+     ndimage.uniform_filter1d(a[::-1], 1, output=out)
+     assert_array_equal(out, expected)
++    # The default output can have another type number, such as long.
++    assert_array_equal(ndimage.uniform_filter1d(a[::-1], 1), expected)
+     ndimage.uniform_filter1d(a, 1, output=a)
+     assert_array_equal(a, expected[::-1])

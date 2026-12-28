@@ -1,0 +1,44 @@
+diff --git a/scipy/ndimage/src/ni_filters.c b/scipy/ndimage/src/ni_filters.c
+--- a/scipy/ndimage/src/ni_filters.c
++++ b/scipy/ndimage/src/ni_filters.c
+@@ -558,12 +558,15 @@
+     int large = 0, uncertain = 0;
+     npy_intp i;
+ 
+-    /* Without overflow, inf and nan are right as they are. */
++    /* TwoSum requires finite operands. The wide sum counts NaNs and
++     * infinities without forming invalid differences such as inf - inf. */
+     for (i = 0; i < count + width - 1; ++i) {
+         double a = fabs(x[i]);
+-        large |= (a > limit) & (a <= DBL_MAX);
+-    }
+-    if (large) {
++        large |= !isfinite(a) || a > limit;
++    }
++    /* The bound uses at most width + 3 rounded additions. Keep their
++     * accumulated relative error below the slack in the factor of two. */
++    if (large || (double)width > 0x1p50) {
+         return 0;
+     }
+     for (i = width - 1; i >= 0; --i) {
+@@ -591,9 +594,8 @@
+         /* Twice the bound, plus the rounding of rest -+ margin below. */
+         margin = margin > 0.0 ? 2 * margin + fabs(rest) * DBL_EPSILON : 0.0;
+         double low = total + (rest - margin);
+-        int finite = fabs(total) <= DBL_MAX;
+-        uncertain |= finite & (low != total + (rest + margin));
+-        y[i] = (finite ? low : total) / width;
++        uncertain |= low != total + (rest + margin);
++        y[i] = low / width;
+     }
+     return !uncertain;
+ }
+@@ -670,7 +672,7 @@
+                                                  &oline_buffer))
+         goto exit;
+     length = PyArray_NDIM(input) > 0 ? PyArray_DIM(input, axis) : 1;
+-    if (!integers) {
++    if (!integers && filter_size > 1) {
+         npy_intp count = length < filter_size ? length : filter_size;
+         errors = PyMem_RawMalloc((count > 0 ? count : 1) * 2 * sizeof(double));
+         if (!errors) {

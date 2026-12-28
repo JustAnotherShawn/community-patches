@@ -1,0 +1,71 @@
+Both patch routes agree.
+Short reproducer on main
+SciPy 2.0.0rc1 NumPy 2.5.5
+After 1e20 leaves (expected 281): 0.0
+Identical windows (expected 56.2 twice): [0.0, 0.0]
+int64 width one: 9007199254740993 -> 9007199254740992
+uint64 width one: 9007199254740993 -> 9007199254740992
+longlong width one: 9007199254740993 -> 9007199254740992
+ulonglong width one: 9007199254740993 -> 9007199254740992
+Short reproducer on final
+SciPy 2.0.0rc1 NumPy 2.5.5
+After 1e20 leaves (expected 281): 281.0
+Identical windows (expected 56.2 twice): [56.2, 56.2]
+int64 width one: 9007199254740993 -> 9007199254740993
+uint64 width one: 9007199254740993 -> 9007199254740993
+longlong width one: 9007199254740993 -> 9007199254740993
+ulonglong width one: 9007199254740993 -> 9007199254740993
+5643 passed, 12 skipped, 1 xfailed in 3.51s
+........................................................................ [ 94%]
+....                                                                     [100%]
+76 passed in 0.29s
+checked 149953 over 1 ulp 0 one ulp 0
+exact comparisons 263962, including 276 overflow cases, no failures
+30 unchanged-region comparisons passed
+27353 final outputs 468952 wrong 0
+whole numbers, outputs 20774764 arrays with a different bit 0
+== -O0
+memory and undefined-behaviour check done: 291060 outputs, wrong 0
+1824640 outputs, different from the exactly rounded sum divided by the size: 0 (worst 0.0e+00)
+== -O2
+memory and undefined-behaviour check done: 291060 outputs, wrong 0
+1824640 outputs, different from the exactly rounded sum divided by the size: 0 (worst 0.0e+00)
+== -O3
+memory and undefined-behaviour check done: 291060 outputs, wrong 0
+1824640 outputs, different from the exactly rounded sum divided by the size: 0 (worst 0.0e+00)
+== -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
+memory and undefined-behaviour check done: 291060 outputs, wrong 0
+1824640 outputs, different from the exactly rounded sum divided by the size: 0 (worst 0.0e+00)
+final: outputs 414045, wrong 0, last digit differs 0 {}
+== final
+  A large, opposite signs OK [1.7e+308, -1.7e+308, 1.6e+308, 1.5e+308] -> [1.7e+308, -1.7e+308, 1.6e+308, 1.5e+308]
+  B 2**27-1 after a small one OK [-1.9999999850988388, 134217727.0, -1.9999999850988388, 134217727.0] -> [-1.9999999850988388, 134217727.0, -1.9999999850988388, 134217727.0]
+  C same, times 1 OK [-1.9999999, 134217727.0, 1.5, 1.25] -> [-1.9999999, 134217727.0, 1.5, 1.25]
+  size 1: wrong 0 of 45000
+  size 2: wrong 0 of 43500
+  size 3: wrong 0 of 42000
+  size 4: wrong 0 of 40500
+  size 5: wrong 0 of 39000
+  size 8: wrong 0 of 34500
+  size 9: wrong 0 of 33000
+final passed 32 of 32 | failed: []
+sample=inf correct=1 invalid=0
+sample=-inf correct=1 invalid=0
+sample=nan correct=1 invalid=0
+outputs 26217010 wrong 0 | first group: split 63455 blocks 158387 exact 62867
+  kind 0: outputs 2009453, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 1: outputs 2024928, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 2: outputs 2031851, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 3: outputs 1992562, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 4: outputs 2024585, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 5: outputs 2005758, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 6: outputs 2005322, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 7: outputs 1997764, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 8: outputs 2010066, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 9: outputs 2022006, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 10: outputs 1978236, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 11: outputs 2061385, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+  kind 12: outputs 2053094, last digits differ 0, clearly wrong 0 (of these sum too large 0)
+Width-one integer outputs checked 4613120
+Overflow tie outputs checked 24
+final seed 2735303 trials 24000: outputs 5958268, wrong 0, sums too large for a double 333718, smallest group 583340

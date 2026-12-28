@@ -1,0 +1,40 @@
+diff --git a/scipy/ndimage/src/ni_filters.c b/scipy/ndimage/src/ni_filters.c
+--- a/scipy/ndimage/src/ni_filters.c
++++ b/scipy/ndimage/src/ni_filters.c
+@@ -636,6 +636,13 @@
+     NI_LineBuffer iline_buffer, oline_buffer;
+     NPY_BEGIN_THREADS_DEF;
+ 
++    /* A one-sample window is an identity. Preserve 64-bit integers
++     * before converting to the double line buffers. */
++    if (filter_size == 1 && PyArray_ISINTEGER(input) &&
++            PyArray_ITEMSIZE(input) == 8 && PyArray_TYPE(input) == PyArray_TYPE(output)) {
++        return PyArray_CopyInto(output, input) == 0;
++    }
++
+     int bits = 0;
+     for (npy_intp w = filter_size - 1; w > 0; w >>= 1) {
+         ++bits;
+diff --git a/scipy/ndimage/tests/test_filters.py b/scipy/ndimage/tests/test_filters.py
+--- a/scipy/ndimage/tests/test_filters.py
++++ b/scipy/ndimage/tests/test_filters.py
+@@ -3105,6 +3105,19 @@
+     assert_array_equal(out[2:], [2, 3, 11 / 3])
+ 
+ 
++@pytest.mark.parametrize("dtype", [np.int64, np.uint64, ">i8", ">u8"])
++def test_uniform_filter1d_size_one_integers(dtype):
++    # A double line buffer would drop the low bits even without any summation.
++    limit = np.iinfo(dtype)
++    a = np.array([2**53 + 1, 2**60 + 27, limit.max, limit.min + 1], dtype=dtype)
++    expected = a[::-1].copy()
++    out = np.empty_like(a)
++    ndimage.uniform_filter1d(a[::-1], 1, output=out)
++    assert_array_equal(out, expected)
++    ndimage.uniform_filter1d(a, 1, output=a)
++    assert_array_equal(a, expected[::-1])
++
++
+ @make_xp_test_case(ndimage.maximum_filter)
+ def test_footprint_all_zeros(xp):
+     # regression test for gh-6876: footprint of all zeros segfaults

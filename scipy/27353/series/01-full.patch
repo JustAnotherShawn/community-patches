@@ -1,0 +1,541 @@
+diff --git a/scipy/ndimage/src/ni_filters.c b/scipy/ndimage/src/ni_filters.c
+index 5b5f7dd..4c7510a 100644
+--- a/scipy/ndimage/src/ni_filters.c
++++ b/scipy/ndimage/src/ni_filters.c
+@@ -32,6 +32,9 @@
+ #include "ni_support.h"
+ #include "ni_filters.h"
+ #include <math.h>
++#include <float.h>
++#include <stdint.h>
++#include <string.h>
+ 
+ #define BUFFER_SIZE 256000
+ 
+@@ -307,6 +310,321 @@ exit:
+     return PyErr_Occurred() ? 0 : 1;
+ }
+ 
++/* Split a binary64 significand into a 27-bit high part and a 26-bit
++ * remainder. memcpy keeps the bit access independent of pointer aliasing. */
++static inline double
++_uniform_high(double x)
++{
++    npy_uint64 bits;
++    memcpy(&bits, &x, sizeof bits);
++    bits &= ~((UINT64_C(1) << 26) - 1);
++    memcpy(&x, &bits, sizeof x);
++    return x;
++}
++
++/* With b = ceil(log2(width)), summing each part over a window needs
++ * at most 27 + exponent_spread + b significant bits. Both updates are
++ * exact when that fits in 53 bits and the leading exponent cannot overflow.
++ * Exclude zero from the exponent range. For subnormals, exponent field 0
++ * is a conservative lower bound on the effective exponent field 1. */
++static int
++_uniform_split(const double *x, double *y, npy_intp n, npy_intp width, int b)
++{
++    unsigned int lo = 2047, hi = 0;
++    double upper = 0.0, lower = 0.0;
++    npy_intp i;
++    for (i = 0; i < n + width - 1; ++i) {
++        npy_uint64 u;
++        memcpy(&u, x + i, sizeof u);
++        unsigned int e = (unsigned int)((u >> 52) & 2047);
++        hi = e > hi ? e : hi;
++        e = (u << 1) == 0 ? 2047 : e;
++        lo = e < lo ? e : lo;
++    }
++    if ((int)hi - (int)lo + b > 26 || (int)hi + b >= 2047) {
++        return 0;
++    }
++    for (i = 0; i < width; ++i) {
++        double high = _uniform_high(x[i]);
++        upper += high;
++        lower += x[i] - high;
++    }
++    y[0] = (upper + lower) / width;
++    for (i = 1; i < n; ++i) {
++        double a = x[i + width - 1], z = x[i - 1];
++        double h = _uniform_high(a), l = _uniform_high(z);
++        upper += h - l;
++        lower += (a - h) - (z - l);
++        y[i] = (upper + lower) / width;
++    }
++    return 1;
++}
++
++/* For large exponent spreads, use a signed fixed-point sum in units of
++ * 2^-1074. A finite binary64 needs at most 2098 bits in these units.
++ * Even a line of 2^63 terms plus a sign bit fits in 34 64-bit words.
++ * Words are ordered low to high, regardless of machine byte order. */
++#define NI_SUM_WORDS 34
++typedef struct {
++    uint64_t word[NI_SUM_WORDS];
++    npy_intp nans, positive_inf, negative_inf;
++} NI_WindowSum;
++
++/* Add a term when it enters the window and remove it when it leaves.
++ * Nonfinite values have counts so they affect only their own windows. */
++static inline void
++_uniform_update(NI_WindowSum *s, double x, int direction)
++{
++    uint64_t bits;
++    memcpy(&bits, &x, sizeof bits);
++    unsigned int exponent = (unsigned int)((bits >> 52) & 2047);
++    uint64_t mantissa = bits & ((UINT64_C(1) << 52) - 1);
++    if (exponent == 2047) {
++        if (mantissa) {
++            s->nans += direction;
++        } else if (bits >> 63) {
++            s->negative_inf += direction;
++        } else {
++            s->positive_inf += direction;
++        }
++        return;
++    }
++    if (exponent) {
++        mantissa |= UINT64_C(1) << 52;
++        --exponent;
++    }
++    unsigned int i = exponent / 64;
++    unsigned int b = exponent % 64;
++    uint64_t low = mantissa << b;
++    uint64_t high = b ? mantissa >> (64 - b) : 0;
++    /* Removing a negative value is the same as adding its magnitude. */
++    if ((bits >> 63) == (direction < 0)) {
++        s->word[i] += low;
++        high += s->word[i] < low;
++        while (high && ++i < NI_SUM_WORDS) {
++            s->word[i] += high;
++            high = s->word[i] < high;
++        }
++    } else {
++        high += s->word[i] < low;
++        s->word[i] -= low;
++        while (high && ++i < NI_SUM_WORDS) {
++            uint64_t borrow = s->word[i] < high;
++            s->word[i] -= high;
++            high = borrow;
++        }
++    }
++}
++
++/* Only needed when rounding the sum itself would overflow. Divide before
++ * scaling, retaining 53 quotient bits, the remainder and any trailing bits. */
++static double
++_uniform_overflow_mean(const uint64_t *words, int negative, uint64_t width)
++{
++    uint64_t magnitude[NI_SUM_WORDS];
++    if (negative) {
++        uint64_t carry = 1;
++        for (int i = 0; i < NI_SUM_WORDS; ++i) {
++            magnitude[i] = ~words[i] + carry;
++            carry &= magnitude[i] == 0;
++        }
++        words = magnitude;
++    }
++    int j = NI_SUM_WORDS * 64;
++    uint64_t q = 0, rem = 0;
++    /* The quotient has at least 1024 - 63 significant integer places
++     * here. Its leading 53 bits are available well before j reaches zero. */
++    while (q < (UINT64_C(1) << 52) && j > 1) {
++        --j;
++        rem = 2 * rem + ((words[j / 64] >> (j % 64)) & 1);
++        q *= 2;
++        if (rem >= width) {
++            rem -= width;
++            ++q;
++        }
++    }
++    --j;
++    rem = 2 * rem + ((words[j / 64] >> (j % 64)) & 1);
++    if (rem == width && !(q & 1)) {
++        for (int i = j - 1; i >= 0; --i) {
++            if ((words[i / 64] >> (i % 64)) & 1) {
++                ++rem;
++                break;
++            }
++        }
++    }
++    if (rem > width || (rem == width && (q & 1))) {
++        ++q;
++    }
++    return ldexp(negative ? -(double)q : (double)q, j + 1 - 1074);
++}
++
++/* As on the short path, round the sum once, then divide by the width. */
++static double
++_uniform_mean(const NI_WindowSum *s, npy_intp width)
++{
++    if (s->nans || (s->positive_inf && s->negative_inf)) {
++        return NAN;
++    }
++    if (s->positive_inf || s->negative_inf) {
++        return s->positive_inf ? INFINITY : -INFINITY;
++    }
++
++    const uint64_t *words = s->word;
++    int i = NI_SUM_WORDS - 1;
++    const int negative = (int)(words[i] >> 63);
++    const uint64_t sign = negative ? UINT64_MAX : 0;
++    while (i && words[i] == sign) {
++        --i;
++    }
++    int scale = 64 * i - 1074;
++    uint64_t high = words[i] ^ sign, tail = 0;
++
++    /* Keep at least 53 bits, a rounding bit and a sticky bit if any
++     * lower bits are discarded. The top non-sign word is nonzero. */
++    if (i && high < (UINT64_C(1) << 54)) {
++        unsigned int shift = 0;
++        do {
++            high <<= 8;
++            shift += 8;
++        } while (high < (UINT64_C(1) << 54));
++        scale -= shift;
++        --i;
++        high |= (words[i] ^ sign) >> (64 - shift);
++        tail = words[i] << shift;
++    }
++    while (i) {
++        tail |= words[--i];
++    }
++    /* In two's complement, negation carries into high exactly when all
++     * discarded bits are zero. Otherwise just mark the nonzero tail. */
++    if (tail) {
++        high |= 1;
++    } else if (negative) {
++        if (++high == 0) {
++            high = 1;
++            scale += 64;
++        }
++    }
++    double value = (double)high;
++    /* high is at most 2^64 after rounding. Smaller shifts cannot overflow. */
++    if (scale >= 960 && value > ldexp(DBL_MAX, -scale)) {
++        return _uniform_overflow_mean(words, negative, (uint64_t)width);
++    }
++    return ldexp(negative ? -value : value, scale) / width;
++}
++
++static void
++_uniform_wide(const double *x, double *y, npy_intp n, npy_intp width)
++{
++    NI_WindowSum sum = {0};
++    npy_intp i;
++    for (i = 0; i < width; ++i) {
++        _uniform_update(&sum, x[i], 1);
++    }
++    y[0] = _uniform_mean(&sum, width);
++    for (i = 1; i < n; ++i) {
++        _uniform_update(&sum, x[i - 1], -1);
++        _uniform_update(&sum, x[i + width - 1], 1);
++        y[i] = _uniform_mean(&sum, width);
++    }
++}
++
++#undef NI_SUM_WORDS
++
++/* The rounded sum of a and b. The rounding error is exact in *err. */
++static inline double
++_two_sum(double a, double b, double *err)
++{
++    double sum = a + b;
++    double t = sum - a;
++    *err = (a - (sum - t)) + (b - t);
++    return sum;
++}
++
++/* Means of count <= width windows without subtracting anything: every
++ * window is the end of the first width samples plus the start of the rest.
++ * err is the sum of the rounding errors and bound limits what err itself
++ * has lost. With bound 0 the result is exact before the final rounding.
++ * Returns 0 if a rounded window sum is not certain to be right.
++ * errors has room for 2 * count values. */
++static int
++_uniform_blocks(const double *x, double *y, double *errors,
++                npy_intp count, npy_intp width)
++{
++    const double limit = DBL_MAX / 4 / width;
++    double *bounds = errors + count;
++    double sum = 0.0, err = 0.0, bound = 0.0, e, lost;
++    int large = 0, uncertain = 0;
++    npy_intp i;
++
++    /* Without overflow, inf and nan are right as they are. */
++    for (i = 0; i < count + width - 1; ++i) {
++        double a = fabs(x[i]);
++        large |= (a > limit) & (a <= DBL_MAX);
++    }
++    if (large) {
++        return 0;
++    }
++    for (i = width - 1; i >= 0; --i) {
++        sum = _two_sum(sum, x[i], &e);
++        err = _two_sum(err, e, &lost);
++        bound += fabs(lost);
++        if (i < count) {
++            y[i] = sum;
++            errors[i] = err;
++            bounds[i] = bound;
++        }
++    }
++    sum = err = bound = 0.0;
++    for (i = 0; i < count; ++i) {
++        if (i > 0) {
++            sum = _two_sum(sum, x[width + i - 1], &e);
++            err = _two_sum(err, e, &lost);
++            bound += fabs(lost);
++        }
++        double total = _two_sum(y[i], sum, &e);
++        double rest = _two_sum(errors[i], err, &lost);
++        double margin = bounds[i] + bound + fabs(lost);
++        rest = _two_sum(rest, e, &lost);
++        margin += fabs(lost);
++        /* Twice the bound, plus the rounding of rest -+ margin below. */
++        margin = margin > 0.0 ? 2 * margin + fabs(rest) * DBL_EPSILON : 0.0;
++        double low = total + (rest - margin);
++        int finite = fabs(total) <= DBL_MAX;
++        uncertain |= finite & (low != total + (rest + margin));
++        y[i] = (finite ? low : total) / width;
++    }
++    return !uncertain;
++}
++
++/* Try the whole line first. If its exponent range is too wide, check groups
++ * separately so that a single outlier stays local. Only a group that neither
++ * short method can do goes to the wide sum. Each group consumes at most
++ * 2 * width - 1 samples, keeping work linear. */
++static void
++_uniform_line(const double *x, double *y, double *errors, npy_intp n,
++              npy_intp width, int b)
++{
++    if (width == 1) {
++        memcpy(y, x, n * sizeof(double));
++        return;
++    }
++    if (n > width && _uniform_split(x, y, n, width, b)) {
++        return;
++    }
++    while (n > 0) {
++        npy_intp count = n < width ? n : width;
++        if (!_uniform_split(x, y, count, width, b) &&
++                !_uniform_blocks(x, y, errors, count, width)) {
++            _uniform_wide(x, y, count, width);
++        }
++        x += count;
++        y += count;
++        n -= count;
++    }
++}
++
+ int
+ NI_UniformFilter1D(PyArrayObject *input, npy_intp filter_size,
+                    int axis, PyArrayObject *output, NI_ExtendMode mode,
+@@ -314,10 +632,20 @@ NI_UniformFilter1D(PyArrayObject *input, npy_intp filter_size,
+ {
+     npy_intp lines, kk, ll, length, size1, size2;
+     int more;
+-    double *ibuffer = NULL, *obuffer = NULL;
++    double *ibuffer = NULL, *obuffer = NULL, *errors = NULL;
+     NI_LineBuffer iline_buffer, oline_buffer;
+     NPY_BEGIN_THREADS_DEF;
+ 
++    int bits = 0;
++    for (npy_intp w = filter_size - 1; w > 0; w >>= 1) {
++        ++bits;
++    }
++    /* Integral samples of at most 32 bits fit exactly in the original
++     * running sum if the window and its extension also fit. */
++    int integers = (PyArray_ISINTEGER(input) || PyArray_ISBOOL(input)) &&
++                   PyArray_ITEMSIZE(input) <= 4 && bits <= 20 &&
++                   ((mode != NI_EXTEND_CONSTANT && mode != NI_EXTEND_GRID_CONSTANT)
++                    || (fabs(cval) <= 4294967296.0 && cval == trunc(cval)));
+     size1 = filter_size / 2;
+     size2 = filter_size - size1 - 1;
+     /* allocate and initialize the line buffers: */
+@@ -334,8 +662,16 @@ NI_UniformFilter1D(PyArrayObject *input, npy_intp filter_size,
+     if (!NI_InitLineBuffer(output, axis, 0, 0, lines, obuffer, mode, 0.0,
+                                                  &oline_buffer))
+         goto exit;
+-    NPY_BEGIN_THREADS;
+     length = PyArray_NDIM(input) > 0 ? PyArray_DIM(input, axis) : 1;
++    if (!integers) {
++        npy_intp count = length < filter_size ? length : filter_size;
++        errors = PyMem_RawMalloc((count > 0 ? count : 1) * 2 * sizeof(double));
++        if (!errors) {
++            PyErr_NoMemory();
++            goto exit;
++        }
++    }
++    NPY_BEGIN_THREADS;
+ 
+     /* iterate over all the array lines: */
+     do {
+@@ -348,7 +684,10 @@ NI_UniformFilter1D(PyArrayObject *input, npy_intp filter_size,
+             /* get lines: */
+             double *iline = NI_GET_LINE(iline_buffer, kk);
+             double *oline = NI_GET_LINE(oline_buffer, kk);
+-            /* do the uniform filter: */
++            if (!integers) {
++                _uniform_line(iline, oline, errors, length, filter_size, bits);
++                continue;
++            }
+             double tmp = 0.0;
+             double *l1 = iline;
+             double *l2 = iline + filter_size;
+@@ -371,6 +710,7 @@ NI_UniformFilter1D(PyArrayObject *input, npy_intp filter_size,
+     NPY_END_THREADS;
+     PyMem_RawFree(ibuffer);
+     PyMem_RawFree(obuffer);
++    PyMem_RawFree(errors);
+     return PyErr_Occurred() ? 0 : 1;
+ }
+ 
+diff --git a/scipy/ndimage/tests/test_filters.py b/scipy/ndimage/tests/test_filters.py
+index 9e8f9b3..32ccac9 100644
+--- a/scipy/ndimage/tests/test_filters.py
++++ b/scipy/ndimage/tests/test_filters.py
+@@ -1,4 +1,5 @@
+ ''' Some tests for filters '''
++import math
+ import functools
+ import itertools
+ import re
+@@ -2976,6 +2977,134 @@ def test_uniform_filter1d_roundoff_errors(xp):
+         xp_assert_equal(xp.sum(out), xp.asarray(10 - filter_size), check_0d=False)
+ 
+ 
++@pytest.mark.parametrize("size, origin", [(2, -1), (3, 0), (4, 1), (11, 2)])
++@pytest.mark.parametrize("values", [
++    [1e20, 280., 281., 282., 283., 284.],
++    [1e40, 1e20, 280., 281., 282., 283., 284.],
++    [1e15, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
++    [1e20, 280., 281., 282., 283., 284., np.nan, 285., 286., 287., 288.],
++    [280., 281., 282., 283., np.nan, 284., 285., 286.],
++    [280., np.inf, 281., 282., 283., 284., 285.],
++])
++def test_uniform_filter1d_uses_only_its_window(values, size, origin):
++    # gh-27353, gh-7818: a large value, an infinity or a nan must not affect
++    # the outputs whose windows do not contain it.
++    x = np.asarray(values)
++    left = size // 2 + origin
++    padded = np.pad(x, (left, size - 1 - left), mode="symmetric")
++    windows = np.lib.stride_tricks.sliding_window_view(padded, size)
++    expected = windows.sum(axis=-1) / size
++    out = ndimage.uniform_filter1d(x, size, origin=origin)
++    assert_allclose(out, expected, rtol=1e-14, atol=0)
++
++
++def test_uniform_filter_uses_only_its_window():
++    # gh-27353, the example with two dimensions
++    x = np.full((4, 6), 280.)
++    x[1, 0] = 1e20
++    assert_array_equal(ndimage.uniform_filter(x, 3)[:, 2:], 280.)
++
++
++def test_uniform_filter1d_rounding():
++    # equal windows give equal results
++    for size in range(1, 12):
++        out = ndimage.uniform_filter1d(np.full(50, 0.1), size)
++        assert_array_equal(out, out[0])
++    # large values that cancel inside a window
++    out = ndimage.uniform_filter1d(np.array([1e40, 283., 1e20, 281., -1e20]), 3)
++    assert_allclose(out[3], 281 / 3, rtol=1e-15)
++    # whole numbers whose sum is above 2**53
++    out = ndimage.uniform_filter1d(np.array([2.**53, 1., 1., 0.]), 3)
++    assert out[1] == (2**53 + 2) / 3
++
++
++@pytest.mark.parametrize("values, expected", [
++    ([1e40, 1e20, 281., -1e20, -1e40], 281 / 5),
++    ([1e308, 1e308, -1e308], 1e308 / 3),
++    ([1e308, 1e308, -np.inf], -np.inf),
++    ([np.finfo(float).max] * 5, np.finfo(float).max),
++    ([np.inf, -np.inf, 1.], np.nan),
++    ([1e300, 1e-300, -1e300], 1e-300 / 3),
++])
++def test_uniform_filter1d_repeated_window(values, expected):
++    # Changing the alignment must not change the mean of the same window.
++    n = len(values)
++    x = np.array([*values, 0., *values])
++    out = ndimage.uniform_filter1d(x, n, origin=-(n // 2))
++    assert_array_equal(out[[0, n + 1]], [expected, expected])
++
++
++@pytest.mark.parametrize("size", [3, 16, 65, 129])
++def test_uniform_filter1d_mixed_ranges(size):
++    # An extreme value anywhere else on the line cannot affect a flat region.
++    x = np.full(521, 0.1)
++    x[[0, 64, 493, 520]] = [np.nan, 1e300, -1e300, np.inf]
++    out = ndimage.uniform_filter1d(x, size, origin=-(size // 2))
++    expected = (size * 0.1) / size
++    assert_array_equal(out[65:494 - size], expected)
++
++
++@pytest.mark.parametrize("cval", [0.5, 1e20, np.inf])
++def test_uniform_filter1d_integer_padding(cval):
++    # A whole-number input does not imply that the padded line is integral.
++    a = np.array([4, 6, 8, 10], dtype=np.int16)
++    out = ndimage.uniform_filter1d(a, 3, mode="constant", cval=cval,
++                                   output=np.float64)
++    assert_array_equal(out, [(10 + cval) / 3, 6., 8., (18 + cval) / 3])
++
++
++def test_uniform_filter1d_carry_and_borrow():
++    # The tiny value must survive a carry across the entire exponent range.
++    tiny = np.finfo(float).smallest_subnormal
++    big = np.finfo(float).max
++    x = np.array([big, 3 * tiny, -big, big, -3 * tiny, -big])
++    out = ndimage.uniform_filter1d(x, 3)
++    assert_array_equal(out[1:5], [tiny, tiny, -tiny, -tiny])
++
++
++@pytest.mark.parametrize("values", [
++    [1.7e308, -1.7e308, 1.6e308],
++    [-(2. - 2.**-26), 2.**27 - 1, 1.5],
++])
++def test_uniform_filter1d_size_one(values):
++    # The mean of one sample is the sample.
++    out = ndimage.uniform_filter1d(np.array(values), 1)
++    assert_array_equal(out, values)
++
++
++@pytest.mark.parametrize("size", [2, 3, 5, 16, 65])
++@pytest.mark.parametrize("bits", [2, 8, 53])
++def test_uniform_filter1d_wide_range(size, bits):
++    # With few bits, many sums are halfway between two doubles.
++    rng = np.random.default_rng(27353)
++    x = rng.integers(-2**bits, 2**bits, 2000).astype(float)
++    x = np.ldexp(x, rng.integers(0, 80, 2000))
++    out = ndimage.uniform_filter1d(x, size, origin=-(size // 2))
++    n = len(x) - size + 1
++    expected = [math.fsum(x[i:i + size]) / size for i in range(n)]
++    assert_array_equal(out[:n], expected)
++
++
++@pytest.mark.parametrize("values, size", [
++    # The large parts of the last two need 54 bits.
++    ([-(2 - 2.**-42), -(2**27 - 2.**-22), -(2 - 2.**-47), 2**27 - 2.**-22], 2),
++    # The last three are just above halfway between two doubles.
++    ([-1., 2., 2.**55, 2.**108], 3),
++    # Only the first windows overflow.
++    ([1.7e308, 1.7e308, 1.7e308, 1e305, 1e305, 1e305], 3),
++])
++def test_uniform_filter1d_last_window(values, size):
++    out = ndimage.uniform_filter1d(np.array(values), size, origin=-(size // 2))
++    assert out[len(values) - size] == math.fsum(values[-size:]) / size
++
++
++@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
++def test_uniform_filter1d_large_integers(dtype):
++    x = np.array([2**60, 1, 2, 3, 4], dtype=dtype)
++    out = ndimage.uniform_filter1d(x, 3, output=np.float64)
++    assert_array_equal(out[2:], [2, 3, 11 / 3])
++
++
+ @make_xp_test_case(ndimage.maximum_filter)
+ def test_footprint_all_zeros(xp):
+     # regression test for gh-6876: footprint of all zeros segfaults
