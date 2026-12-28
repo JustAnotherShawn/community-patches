@@ -1,0 +1,52 @@
+{
+  "after33": {
+    "exactly_equal_rejected": 16,
+    "outcomes": {
+      "right": 4947,
+      "offset larger than the key type decimal": 776,
+      "right (reversed, refused)": 3159,
+      "other error, reversed decimal: type_coercion caused by Arrow error": 54,
+      "REFUSED VALID decimal: Error during planning Invalid window frame": 10,
+      "REFUSED VALID decimal: type_coercion caused by Arrow error": 51,
+      "ACCEPTED REVERSED decimal, rows right": 3
+    }
+  },
+  "candidate": {
+    "exactly_equal_rejected": 0,
+    "outcomes": {
+      "right": 4957,
+      "offset larger than the key type decimal": 776,
+      "right (reversed, refused)": 3162,
+      "other error, reversed decimal: type_coercion caused by Arrow error": 54,
+      "REFUSED VALID decimal: type_coercion caused by Arrow error": 51
+    }
+  },
+  "changed": [
+    [
+      "REFUSED VALID decimal: Error during planning Invalid window frame",
+      "right",
+      10
+    ],
+    [
+      "ACCEPTED REVERSED decimal, rows right",
+      "right (reversed, refused)",
+      3
+    ]
+  ],
+  "sha256": {
+    "../h9r/h9q/equal-tail.log": "37e1ded1ec92fb9368cf870d17cf20bc57ce696db4189b67c7a152e2cb163537",
+    "../h9r/h9q/raw.log": "6b62f7a3027e1738eedba0319d43a527acdf076da4c3cf1d100a119d6b57d7c6",
+    "h9x/equal-tail.log": "f20ec38ee4d17e3e247a6a3675ee453b234e8e61f60b054c1deebd76ae9805cd",
+    "h9x/raw.log": "d69060a2155a20193f6eecf47351e838ebd065e14fd8b486c8377579228b04f8",
+    "41-nearest-single.patch": "0f3cac51906073865e9011dc76bf0707d34dadb75de0f86a0caf7cea90fbc8c4",
+    "39-printed-equality.patch": "a755862b397790a702eb789a4b720452ca0fee5901478726bcdaea9323d54675",
+    "42-keep-right-order.patch": "c740045cfe7360757f7c8f7af027ccf4af709c9d2d12cef47b077b3a51173384",
+    "38-independent-endpoints.patch": "55274fbce806cbf8ceb372dac0493cb2a565df354b5481e26a0e55b2682350e0",
+    "37-coarse-keys.patch": "8dad6b8092a2f50918b5a560452f2b7620a8f13bbb621c757c0e7d3e166010a5",
+    "input/equal-tail.rs": "cb4fbc845b7aef0214af98027e10f986f43058d6655811145772281ed2523abf",
+    "input/typed_frames.rs": "5971fe5b2f0e19127bafc592e8715b09bfe415fe6f9ce6dcb8e3f40248814c1d",
+    "sample.py": "7bf34f042cd258c22cb279456a4be1d0498e5e25c783e37a21407dc0d5680680",
+    "35-exact-offset-text.patch": "ea028f6728914db87fa0188270a5bf44568163800b6c44d734cd5f9f902849e7",
+    "36-distinct-double-offsets.patch": "7f28f1e55da2b97685f073af217749ded94f59797938797423e191de6f2d5b12"
+  }
+}

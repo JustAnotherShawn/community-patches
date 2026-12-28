@@ -1,0 +1,153 @@
+diff --git a/datafusion/functions-aggregate/src/covariance.rs b/datafusion/functions-aggregate/src/covariance.rs
+index 21eefef..d50bb59 100644
+--- a/datafusion/functions-aggregate/src/covariance.rs
++++ b/datafusion/functions-aggregate/src/covariance.rs
+@@ -386,6 +386,19 @@ impl Accumulator for CovarianceAccumulator {
+             if c == 0_u64 {
+                 continue;
+             }
++            // Preserve the first partial without computing a correction
++            // whose intermediate products can overflow before scaling by zero.
++            if self.count == 0
++                && means1.value(i).is_finite()
++                && means2.value(i).is_finite()
++                && cs.value(i).is_finite()
++            {
++                self.count = c;
++                self.mean1 = means1.value(i);
++                self.mean2 = means2.value(i);
++                self.algo_const = cs.value(i);
++                continue;
++            }
+             let new_count = self.count + c;
+             let new_mean1 = self.mean1 * self.count as f64 / new_count as f64
+                 + means1.value(i) * c as f64 / new_count as f64;
+diff --git a/datafusion/functions-aggregate/src/regr.rs b/datafusion/functions-aggregate/src/regr.rs
+index e6cb461..6d7d0c5 100644
+--- a/datafusion/functions-aggregate/src/regr.rs
++++ b/datafusion/functions-aggregate/src/regr.rs
+@@ -731,6 +731,23 @@ impl Accumulator for RegrAccumulator {
+                 algo_const_arr.value(i),
+             );
+ 
++            // Copy a finite first partial before any products of means.
++            if count_a == 0
++                && mean_x_b.is_finite()
++                && mean_y_b.is_finite()
++                && m2_x_b.is_finite()
++                && m2_y_b.is_finite()
++                && algo_const_b.is_finite()
++            {
++                self.count = count_b;
++                self.mean_x = mean_x_b;
++                self.mean_y = mean_y_b;
++                self.m2_x = m2_x_b;
++                self.m2_y = m2_y_b;
++                self.algo_const = algo_const_b;
++                continue;
++            }
++
+             // Assuming two different batches of input have calculated the states:
+             // batch A of Y, X -> {count_a, mean_x_a, mean_y_a, m2_x_a, algo_const_a}
+             // batch B of Y, X -> {count_b, mean_x_b, mean_y_b, m2_x_b, algo_const_b}
+diff --git a/datafusion/functions-aggregate/src/variance.rs b/datafusion/functions-aggregate/src/variance.rs
+index 7a33025..2223c3f 100644
+--- a/datafusion/functions-aggregate/src/variance.rs
++++ b/datafusion/functions-aggregate/src/variance.rs
+@@ -348,6 +348,12 @@ fn merge(
+     m22: f64,
+ ) -> (u64, f64, f64) {
+     debug_assert!(count != 0 || count2 != 0, "Cannot merge two empty states");
++    // The empty destination is the identity. Even a finite mean may
++    // overflow when squared before multiplying by a zero count.
++    // Keep existing non-finite propagation for already exceptional states.
++    if count == 0 && mean2.is_finite() && m22.is_finite() {
++        return (count2, mean2, m22);
++    }
+     let new_count = count + count2;
+     let new_mean =
+         mean * count as f64 / new_count as f64 + mean2 * count2 as f64 / new_count as f64;
+@@ -917,6 +923,83 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn merging_into_empty_preserves_large_finite_moments() -> Result<()> {
++        use crate::correlation::CorrelationAccumulator;
++        use crate::covariance::CovarianceAccumulator;
++        use crate::regr::{RegrAccumulator, RegrType};
++        use crate::stddev::StddevAccumulator;
++
++        fn check<A: Accumulator>(
++            make: impl Fn() -> Result<A>,
++            input: &[ArrayRef],
++            expected: Option<f64>,
++        ) -> Result<()> {
++            let mut source = make()?;
++            source.update_batch(input)?;
++            assert_eq!(source.evaluate()?, ScalarValue::Float64(expected));
++            let partial = source.state()?;
++            let arrays = partial
++                .iter()
++                .map(ScalarValue::to_array)
++                .collect::<Result<Vec<_>>>()?;
++            let mut merged = make()?;
++            merged.merge_batch(&arrays)?;
++            assert_eq!(merged.evaluate()?, ScalarValue::Float64(expected));
++            assert_eq!(merged.state()?, partial);
++            Ok(())
++        }
++
++        // The first variable is constant. Every original field is finite.
++        let values: [ArrayRef; 2] = [
++            Arc::new(Float64Array::from(vec![1e308, 1e308])),
++            Arc::new(Float64Array::from(vec![1., 4.])),
++        ];
++        check(
++            || VarianceAccumulator::try_new(StatsType::Population),
++            &values[..1],
++            Some(0.0),
++        )?;
++        check(
++            || StddevAccumulator::try_new(StatsType::Sample),
++            &values[..1],
++            Some(0.0),
++        )?;
++        check(
++            || CovarianceAccumulator::try_new(StatsType::Population),
++            &values,
++            Some(0.0),
++        )?;
++        check(CorrelationAccumulator::try_new, &values, None)?;
++        check(
++            || RegrAccumulator::try_new(&RegrType::Slope),
++            &values,
++            Some(0.0),
++        )?;
++        check(
++            || RegrAccumulator::try_new(&RegrType::AvgY),
++            &values,
++            Some(1e308),
++        )?;
++        Ok(())
++    }
++
++    #[test]
++    fn merge_large_finite_moments_into_empty_group() -> Result<()> {
++        // Empty partials on either side should have no effect.
++        let partials: [ArrayRef; 3] = [
++            Arc::new(UInt64Array::from(vec![0, 2, 0])),
++            Arc::new(Float64Array::from(vec![0., 1e308, 0.])),
++            Arc::new(Float64Array::from(vec![0., 0., 0.])),
++        ];
++        let mut groups = VarianceGroupsAccumulator::new(StatsType::Population);
++        groups.merge_batch(&partials, &[0, 0, 0], 1)?;
++        assert_eq!(groups.counts, [2]);
++        assert_eq!(groups.means, [1e308]);
++        assert_eq!(groups.m2s, [0.]);
++        Ok(())
++    }
++
+     #[test]
+     fn test_groups_accumulator_merge_empty_states() -> Result<()> {
+         let state_1 = vec![

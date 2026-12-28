@@ -1,0 +1,71 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index d5dd371..0b5fec7 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1786,16 +1786,21 @@ fn round_frame_offsets(
+             ScalarValue::IntervalDayTime(Some(v)) => Some((0, v.days)),
+             _ => None,
+         };
+-        let same_shift = calendar(&far).zip(calendar(&near)).is_some_and(|(a, b)| {
+-            // Without a named time zone, every day has 24 hours
+-            a.0 == b.0 && (a.1 == b.1 || !has_named_time_zone(key_type))
+-        });
++        let shifts = calendar(&far).zip(calendar(&near));
+         let opposite = match negate_offset(&near) {
+             Ok(opposite) => opposite,
+-            // The minimum day or month has no positive counterpart. Only
+-            // identical civil shifts cancel on every row, even across DST.
+-            // A crossed gap then contains no finite key. Keep NULL peers.
+-            Err(_) if same_shift => {
++            // The minimum day or month has no positive counterpart. A
++            // different civil day may make this gap nonempty after a clock
++            // change. Keep both rounded bounds for row-wise evaluation.
++            Err(_) if shifts.is_some_and(|(a, b)| a.0 == b.0) => {
++                if shifts.is_some_and(|(a, b)| a.1 != b.1)
++                    && let DataType::Timestamp(_, Some(zone)) = key_type
++                    && datafusion_expr::window_state::time_zone_offset_spread(zone)
++                        != Some(0)
++                {
++                    return Ok(());
++                }
++                // A common shift or a fixed clock leaves only NULL peers.
+                 let back = match key_type {
+                     DataType::Date32 | DataType::Date64 => {
+                         ScalarValue::new_interval_mdn(0, -1, 0)
+@@ -2817,21 +2822,27 @@ mod test {
+         let gap = [(i32::MIN, 500_000_000), (i32::MIN + 1, -86_399_500_000_000)]
+             .map(|(days, nanos)| ScalarValue::new_interval_mdn(0, days, nanos));
+         let zone = |zone: &str| DataType::Timestamp(TimeUnit::Second, Some(zone.into()));
+-        for key in [&second, &DataType::Date32, &zone("UTC"), &zone("+05:30")] {
++        for key in [
++            &second,
++            &DataType::Date32,
++            &zone("UTC"),
++            &zone("+05:30"),
++            &zone("Etc/UTC"),
++            &zone("GMT"),
++        ] {
+             let (a, b) =
+                 coerce(key, Following(gap[0].clone()), Following(gap[1].clone()))?;
+             assert!(a.has_negative_offset_part());
+             assert_eq!(b, CurrentRow);
+         }
+         let berlin = zone("Europe/Berlin");
+-        assert!(
+-            coerce(
+-                &berlin,
+-                Following(gap[0].clone()),
+-                Following(gap[1].clone())
+-            )
+-            .is_err()
+-        );
++        let (a, b) = coerce(
++            &berlin,
++            Following(gap[0].clone()),
++            Following(gap[1].clone()),
++        )?;
++        assert!(matches!(a, Following(_)) && matches!(b, Following(_)));
++        assert_eq!(coerce(&berlin, a.clone(), b.clone())?, (a, b));
+         for duration in [
+             ScalarValue::DurationSecond(Some(i64::MIN)),
+             ScalarValue::DurationMillisecond(Some(i64::MIN)),

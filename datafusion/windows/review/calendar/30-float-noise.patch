@@ -1,0 +1,77 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 0b5fec7..75c51fd 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1689,9 +1689,18 @@ fn round_frame_offsets(
+     // forcing six or fifteen digits can discard entire keys. Keep exact
+     // integers. Use the shorter value only within one source step and
+     // when the precision budget still has room for a fractional digit.
+-    fn decimal_text(v: f64, low: f64, high: f64, digits: u32) -> ScalarValue {
++    // The noise of a calculation can be many float steps wide: 1.1 - 1.0 is
++    // 0.10000000000000009. If the float is precise enough, count in steps of
++    // the key and keep only a few decimals of a step.
++    let scale = decimal_scale(key_type).unwrap_or(0);
++    let decimal_text = |v: f64, low: f64, high: f64, digits: u32, decimals: i32| {
+         if v.fract() == 0.0 {
+-            return format!("{v:.0}").into();
++            return ScalarValue::from(format!("{v:.0}"));
++        }
++        let unit = 10_f64.powi(scale.into());
++        if (high - low) * unit < 0.5 * 10_f64.powi(-decimals) {
++            let steps = v * unit;
++            return format!("{steps:.*}e{}", decimals as usize, -i16::from(scale)).into();
+         }
+         let short = format!("{v:.*e}", digits as usize - 1);
+         if let Ok(x) = short.parse::<f64>()
+@@ -1707,7 +1716,7 @@ fn round_frame_offsets(
+         } else {
+             v.to_string().into()
+         }
+-    }
++    };
+     let decimal_offsets;
+     let offsets = if key_type.is_decimal() {
+         decimal_offsets = offsets.clone().map(|offset| {
+@@ -1717,9 +1726,10 @@ fn round_frame_offsets(
+                     v.next_down().into(),
+                     v.next_up().into(),
+                     f32::DIGITS,
++                    3,
+                 ),
+                 ScalarValue::Float64(Some(v)) if v.is_finite() => {
+-                    decimal_text(v, v.next_down(), v.next_up(), f64::DIGITS)
++                    decimal_text(v, v.next_down(), v.next_up(), f64::DIGITS, 6)
+                 }
+                 offset => offset,
+             })
+@@ -2746,9 +2756,14 @@ mod test {
+             let (_, b) = coerce(&whole, Preceding(near.clone()), Preceding(far))?;
+             assert!(matches!(b, Preceding(_)));
+         }
+-        for (noisy, digits) in
+-            [(0.7 + 0.1, 8), (0.1 + 0.2, 3), (4e9 + 2.0, 40_000_000_020)]
+-        {
++        for (noisy, digits) in [
++            (0.7 + 0.1, 8),
++            (0.1 + 0.2, 3),
++            (4e9 + 2.0, 40_000_000_020),
++            (1.1 - 1.0, 1),
++            ((0..60).map(|_| 0.1).sum::<f64>(), 60),
++            (f64::from(1.1_f32 - 1.0_f32), 1),
++        ] {
+             let noisy = ScalarValue::from(noisy);
+             let key = DataType::Decimal128(20, 1);
+             let exact = ScalarValue::Decimal128(Some(digits), 20, 1);
+@@ -2757,6 +2772,12 @@ mod test {
+                 (Preceding(exact.clone()), Following(exact))
+             );
+         }
++        // Two calculations of the same offset are not in the wrong order
++        let same = [1.2 - 1.0, 0.2].map(ScalarValue::from);
++        for [far, near] in [[&same[0], &same[1]], [&same[1], &same[0]]] {
++            let (_, b) = coerce(&whole, Preceding(far.clone()), Preceding(near.clone()))?;
++            assert!(matches!(b, Following(_)));
++        }
+         // Only the offset that is rounded up needs another digit than the key
+         let wide = |v: i128| ScalarValue::Decimal128(Some(v), 38, 1);
+         assert_eq!(

@@ -1,0 +1,152 @@
+--- a/datafusion/ffi/src/udaf/mod.rs
++++ b/datafusion/ffi/src/udaf/mod.rs
+@@ -7,7 +7,7 @@
+ use arrow::datatypes::{DataType, Field};
+ use arrow::ffi::FFI_ArrowSchema;
+ use arrow_schema::FieldRef;
+-use datafusion_common::{DataFusionError, Result, ffi_datafusion_err};
++use datafusion_common::{DataFusionError, Result, ScalarValue, ffi_datafusion_err};
+ use datafusion_expr::function::AggregateFunctionSimplification;
+ use datafusion_expr::type_coercion::functions::fields_with_udf;
+ use datafusion_expr::{
+@@ -149,6 +149,13 @@
+         needs_state: bool,
+     )
+         -> FFI_Result<FFI_Accumulator>,
++
++    /// FFI equivalent to [`AggregateUDF::default_value`]. The result is a
++    /// `ScalarValue` in protobuf form.
++    pub default_value: unsafe extern "C" fn(
++        udaf: &FFI_AggregateUDF,
++        data_type: WrappedSchema,
++    ) -> FFI_Result<SVec<u8>>,
+ }
+ 
+ unsafe impl Send for FFI_AggregateUDF {}
+@@ -360,6 +367,20 @@
+     unsafe { udaf.inner().distinct_handling().into() }
+ }
+ 
++unsafe extern "C" fn default_value_fn_wrapper(
++    udaf: &FFI_AggregateUDF,
++    data_type: WrappedSchema,
++) -> FFI_Result<SVec<u8>> {
++    unsafe {
++        let data_type = sresult_return!(DataType::try_from(&data_type.0));
++        let value = sresult_return!(udaf.inner().default_value(&data_type));
++        let proto_value: datafusion_proto::protobuf::ScalarValue =
++            sresult_return!((&value).try_into());
++
++        FFI_Result::Ok(proto_value.encode_to_vec().into_iter().collect())
++    }
++}
++
+ unsafe extern "C" fn coerce_types_fn_wrapper(
+     udaf: &FFI_AggregateUDF,
+     arg_types: SVec<WrappedSchema>,
+@@ -438,6 +459,7 @@
+             supports_null_handling_clause: supports_null_handling_clause_fn_wrapper,
+             distinct_handling: distinct_handling_fn_wrapper,
+             create_expanding_accumulator: create_expanding_accumulator_fn_wrapper,
++            default_value: default_value_fn_wrapper,
+         }
+     }
+ }
+@@ -627,6 +649,18 @@
+         }
+     }
+ 
++    fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
++        let data_type = WrappedSchema(FFI_ArrowSchema::try_from(data_type)?);
++        unsafe {
++            let bytes = df_result!((self.udaf.default_value)(&self.udaf, data_type))?;
++            let proto_value =
++                datafusion_proto::protobuf::ScalarValue::decode(bytes.as_ref())
++                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
++
++            ScalarValue::try_from(&proto_value).map_err(DataFusionError::from)
++        }
++    }
++
+     fn with_beneficial_ordering(
+         self: Arc<Self>,
+         beneficial_ordering: bool,
+@@ -735,12 +769,15 @@
+ #[cfg(test)]
+ mod tests {
+ 
++    use arrow::array::ArrayRef;
++    use arrow::compute::concat_batches;
+     use arrow::datatypes::{Metadata, Schema};
+     use datafusion::common::create_array;
++    use datafusion::functions_aggregate::count::Count;
+     use datafusion::functions_aggregate::sum::Sum;
+     use datafusion::physical_expr::PhysicalSortExpr;
+     use datafusion::physical_plan::expressions::col;
+-    use datafusion::scalar::ScalarValue;
++    use datafusion::prelude::SessionContext;
+ 
+     use super::*;
+ 
+@@ -981,6 +1018,44 @@
+         Ok(())
+     }
+ 
++    /// `COUNT` of no rows is 0, not NULL. Empty window frames and decorrelated
++    /// subqueries take that value from `default_value`.
++    #[tokio::test]
++    async fn test_default_value_of_empty_input() -> Result<()> {
++        let foreign_count = create_test_foreign_udaf(Count::new())?;
++        assert_eq!(
++            foreign_count.default_value(&DataType::Int64)?,
++            ScalarValue::Int64(Some(0))
++        );
++        let foreign_sum = create_test_foreign_udaf(Sum::new())?;
++        assert_eq!(
++            foreign_sum.default_value(&DataType::Float64)?,
++            ScalarValue::Float64(None)
++        );
++
++        let ctx = SessionContext::new();
++        ctx.register_udaf(foreign_count);
++        ctx.sql("CREATE TABLE t AS VALUES (1), (2)").await?;
++        for (sql, expected) in [
++            (
++                "SELECT count(column1) OVER (ORDER BY column1 \
++                 ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) FROM t ORDER BY column1",
++                [0, 1],
++            ),
++            (
++                "SELECT (SELECT count(b.column1) FROM t b \
++                 WHERE b.column1 = a.column1 + 1) FROM t a ORDER BY a.column1",
++                [1, 0],
++            ),
++        ] {
++            let batches = ctx.sql(sql).await?.collect().await?;
++            let batch = concat_batches(&batches[0].schema(), &batches)?;
++            let expected = create_array!(Int64, expected.to_vec()) as ArrayRef;
++            assert_eq!(batch.column(0), &expected, "{sql}");
++        }
++        Ok(())
++    }
++
+     fn test_round_trip_order_sensitivity(sensitivity: AggregateOrderSensitivity) {
+         let ffi_sensitivity: FFI_AggregateOrderSensitivity = sensitivity.into();
+         let round_trip_sensitivity: AggregateOrderSensitivity = ffi_sensitivity.into();
+--- a/docs/source/library-user-guide/upgrading/index.md
++++ b/docs/source/library-user-guide/upgrading/index.md
+@@ -758,6 +758,14 @@
+ ```
+ 
+ [#27786]: https://github.com/apache/datafusion/pull/27786
++
++### `FFI_AggregateUDF` forwards growing windows and empty-input defaults
++
++`FFI_AggregateUDF` has two new callbacks. `create_expanding_accumulator`
++selects the accumulator for growing windows, including windows that report
++their state. `default_value` supplies the aggregate's result for empty input,
++for example zero for `COUNT`. Both the producer and the consumer must be
++rebuilt against 57.0.0 because the struct layout has changed.
+ 
+ ### `FFI_ScalarUDF` passes scalar arguments as scalars
+ 

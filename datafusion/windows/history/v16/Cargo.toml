@@ -1,0 +1,15 @@
+[package]
+name = "df-jan-window-probe"
+version = "0.0.1"
+edition = "2021"
+publish = false
+[dependencies]
+datafusion = {version="=16.0.0",default-features=false}
+tokio = { version="1", features=["rt","macros"] }
+chrono = "=0.4.31"
+datafusion-common = "=16.0.0"
+datafusion-expr = "=16.0.0"
+datafusion-row = "=16.0.0"
+datafusion-physical-expr = "=16.0.0"
+datafusion-sql = "=16.0.0"
+datafusion-optimizer = "=16.0.0"

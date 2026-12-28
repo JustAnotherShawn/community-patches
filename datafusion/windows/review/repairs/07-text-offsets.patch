@@ -1,0 +1,83 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 94a45c8..6b68b34 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1338,29 +1338,20 @@ fn transform_schema_to_nonview(dfschema: &DFSchemaRef) -> Option<Result<DFSchema
+     ))
+ }
+ 
+-/// Casts the given `value` to `target_type`. Note that this function
+-/// only considers `Null` or `Utf8` values.
++/// Coerce scalar frame offsets, including text supplied by non-SQL plans.
+ fn coerce_scalar(target_type: &DataType, value: &ScalarValue) -> Result<ScalarValue> {
+-    match value {
+-        // Coerce Utf8 values:
+-        ScalarValue::Utf8(Some(val)) => {
+-            ScalarValue::try_from_string(val.clone(), target_type)
+-        }
+-        s => {
+-            if s.is_null() {
+-                // Coerce `Null` values:
+-                ScalarValue::try_from(target_type)
+-            } else if (target_type.is_floating() || target_type.is_decimal())
+-                && s.data_type().is_numeric()
+-            {
+-                // We convert `sqlparser` outputs to `Utf8`, but other plans have
+-                // typed offsets. In Substrait plans they are always integers.
+-                s.cast_to(target_type)
+-            } else {
+-                // The arithmetic of RANGE frames accepts any mix of integer types
+-                Ok(s.clone())
+-            }
+-        }
++    if let Some(Some(text)) = value.try_as_str() {
++        ScalarValue::try_from_string(text.to_owned(), target_type)
++    } else if value.is_null() {
++        ScalarValue::try_from(target_type)
++    } else if (target_type.is_floating() || target_type.is_decimal())
++        && value.data_type().is_numeric()
++    {
++        // Substrait plans always use integer offsets.
++        value.cast_to(target_type)
++    } else {
++        // The arithmetic of RANGE frames accepts any mix of integer types.
++        Ok(value.clone())
+     }
+ }
+ 
+@@ -1661,7 +1652,7 @@ fn round_frame_offsets(
+ /// offset is already a multiple of the key's smallest step. A fixed number
+ /// of extra digits can round away a nonzero tail, or overflow for wide keys.
+ fn decimal_bound(offset: &ScalarValue, scale: i8, up: bool) -> Option<i256> {
+-    let (whole, negative) = if let ScalarValue::Utf8(Some(text)) = offset {
++    let (whole, negative) = if let Some(Some(text)) = offset.try_as_str() {
+         // The ordinary cast already validated the syntax and range. Keep
+         // the digits up to the key scale, then test the entire tail.
+         let text = text.trim_ascii();
+@@ -2449,6 +2440,26 @@ mod test {
+             digit(1),
+         )?;
+         check(&integer, "-1e-40", digit(-1), digit(0))?;
++        // The spelling of a decimal distance determines its direction of
++        // rounding, irrespective of the string representation in the plan.
++        for offset in [
++            ScalarValue::Utf8View(Some("0.9".into())),
++            ScalarValue::LargeUtf8(Some("0.9".into())),
++            ScalarValue::Dictionary(
++                Box::new(DataType::Int8),
++                Box::new(ScalarValue::Utf8(Some("0.9".into()))),
++            ),
++        ] {
++            assert_eq!(
++                coerce(&integer, Preceding(offset.clone()), CurrentRow)?,
++                (Preceding(digit(0)), CurrentRow)
++            );
++            assert_eq!(
++                coerce(&integer, Following(offset), Following(digit(2)))?,
++                (Following(digit(1)), Following(digit(2)))
++            );
++        }
++
+         // 10^38 + 0.75 fits this key type, but not Decimal256(76, 38).
+         let wide = DataType::Decimal256(60, 0);
+         let val = |v| {

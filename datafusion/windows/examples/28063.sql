@@ -1,0 +1,7 @@
+WITH d AS (
+  SELECT id, arrow_cast(o, 'Dictionary(Int16, Int32)') AS k, v
+  FROM (VALUES (1,10,1),(2,10,2),(3,20,4),(4,30,8),(5,NULL,16)) AS b(id,o,v)
+)
+SELECT id, sum(v) OVER (ORDER BY k RANGE BETWEEN 10 PRECEDING AND CURRENT ROW),
+  count(*) OVER (ORDER BY k RANGE BETWEEN 0 FOLLOWING AND 0 FOLLOWING)
+FROM d ORDER BY id;

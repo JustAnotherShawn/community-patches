@@ -1,0 +1,133 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 6d65454..46f948f 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1686,6 +1686,19 @@ fn round_frame_offsets(
+     while let DataType::Dictionary(_, value_type) = key_type {
+         key_type = value_type;
+     }
++    // A float stands for the decimal digits that it can hold. More digits are
++    // noise: `0.7 + 0.1` is 0.7999999999999999, and must not become 0.7.
++    let offsets = &offsets.clone().map(|offset| {
++        offset.map(|offset| match offset {
++            ScalarValue::Float32(Some(v)) if v.is_finite() => {
++                format!("{v:.*e}", f32::DIGITS as usize - 1).into()
++            }
++            ScalarValue::Float64(Some(v)) if v.is_finite() => {
++                format!("{v:.*e}", f64::DIGITS as usize - 1).into()
++            }
++            offset => offset,
++        })
++    });
+     let written = [&frame.start_bound, &frame.end_bound].map(frame_offset);
+     let written = written.map(|offset| offset.cloned());
+     let bounds = [
+@@ -1742,12 +1755,16 @@ fn round_frame_offsets(
+             ScalarValue::IntervalDayTime(Some(v)) => Some((0, v.days)),
+             _ => None,
+         };
++        let same_shift = calendar(&far).zip(calendar(&near)).is_some_and(|(a, b)| {
++            // Without a named time zone, every day has 24 hours
++            a.0 == b.0 && (a.1 == b.1 || !has_named_time_zone(key_type))
++        });
+         let opposite = match negate_offset(&near) {
+             Ok(opposite) => opposite,
+             // The minimum day or month has no positive counterpart. Only
+             // identical civil shifts cancel on every row, even across DST.
+             // A crossed gap then contains no finite key. Keep NULL peers.
+-            Err(_) if calendar(&far).is_some_and(|c| Some(c) == calendar(&near)) => {
++            Err(_) if same_shift => {
+                 let back = match key_type {
+                     DataType::Date32 | DataType::Date64 => {
+                         ScalarValue::new_interval_mdn(0, -1, 0)
+@@ -1808,6 +1825,12 @@ fn least_time_between([far, near]: &[ScalarValue; 2]) -> Option<i128> {
+     Some((months * 28 * DAY).min(months * 31 * DAY) + near - far)
+ }
+ 
++/// Whether a day of `key_type` can be shorter or longer than 24 hours
++fn has_named_time_zone(key_type: &DataType) -> bool {
++    matches!(key_type, DataType::Timestamp(_, Some(zone))
++        if zone.as_ref() != "UTC" && !zone.starts_with(['+', '-']))
++}
++
+ fn negate_offset(offset: &ScalarValue) -> Result<ScalarValue> {
+     use ScalarValue::{DurationMicrosecond, DurationMillisecond, DurationSecond};
+     let negate = |v: i64| {
+@@ -1865,8 +1888,7 @@ fn decimal_bound(offset: &ScalarValue, scale: i8, up: bool) -> Option<i256> {
+             negative,
+         )
+     } else {
+-        // Typed decimal and integer offsets already have an exact coefficient.
+-        // Floating offsets keep their existing conversion.
++        // Typed decimal and integer offsets already have an exact coefficient
+         let dtype = offset.data_type();
+         let source = if dtype.is_integer() {
+             0
+@@ -1948,9 +1970,8 @@ fn round_time(
+     // Only carry 24 elapsed hours into calendar days when that is exact.
+     // In a named zone, widen milliseconds or use an elapsed duration at
+     // the key resolution. A duration cannot encode calendar components.
+-    if let DataType::Timestamp(resolution, Some(zone)) = key_type
+-        && zone.as_ref() != "UTC"
+-        && !zone.starts_with(['+', '-'])
++    if let DataType::Timestamp(resolution, _) = key_type
++        && has_named_time_zone(key_type)
+     {
+         if let Ok(nanos) = i64::try_from(rounded) {
+             return Ok(Some(ScalarValue::new_interval_mdn(months, days, nanos)));
+@@ -2681,6 +2702,29 @@ mod test {
+             let (_, b) = coerce(&whole, Preceding(near), Preceding(far))?;
+             assert!(matches!(b, Preceding(_)));
+         }
++        // A float is rounded like the digits that it stands for
++        let near = ScalarValue::from(0.3_f64);
++        for far in [ScalarValue::from(0.7_f64), ScalarValue::from(0.7_f32)] {
++            assert_eq!(
++                coerce(&whole, Preceding(far.clone()), Following(far.clone()))?,
++                coerce(&whole, Preceding("0.7".into()), Following("0.7".into()))?
++            );
++            let (a, b) = coerce(&whole, Preceding(far.clone()), Preceding(near.clone()))?;
++            assert!(matches!(a, Preceding(_)) && matches!(b, Following(_)));
++            let (_, b) = coerce(&whole, Preceding(near.clone()), Preceding(far))?;
++            assert!(matches!(b, Preceding(_)));
++        }
++        for (noisy, digits) in
++            [(0.7 + 0.1, 8), (0.1 + 0.2, 3), (4e9 + 2.0, 40_000_000_020)]
++        {
++            let noisy = ScalarValue::from(noisy);
++            let key = DataType::Decimal128(20, 1);
++            let exact = ScalarValue::Decimal128(Some(digits), 20, 1);
++            assert_eq!(
++                coerce(&key, Preceding(noisy.clone()), Following(noisy))?,
++                (Preceding(exact.clone()), Following(exact))
++            );
++        }
+         // Only the offset that is rounded up needs another digit than the key
+         let wide = |v: i128| ScalarValue::Decimal128(Some(v), 38, 1);
+         assert_eq!(
+@@ -2721,6 +2765,25 @@ mod test {
+                 assert_eq!(coerce(&second, a.clone(), b.clone())?, (a, b));
+             }
+         }
++        // The same moment with other days: a day has 24 hours without a named zone
++        let gap = [(i32::MIN, 500_000_000), (i32::MIN + 1, -86_399_500_000_000)]
++            .map(|(days, nanos)| ScalarValue::new_interval_mdn(0, days, nanos));
++        let zone = |zone: &str| DataType::Timestamp(TimeUnit::Second, Some(zone.into()));
++        for key in [&second, &DataType::Date32, &zone("UTC"), &zone("+05:30")] {
++            let (a, b) =
++                coerce(key, Following(gap[0].clone()), Following(gap[1].clone()))?;
++            assert!(a.has_negative_offset_part());
++            assert_eq!(b, CurrentRow);
++        }
++        let berlin = zone("Europe/Berlin");
++        assert!(
++            coerce(
++                &berlin,
++                Following(gap[0].clone()),
++                Following(gap[1].clone())
++            )
++            .is_err()
++        );
+         for duration in [
+             ScalarValue::DurationSecond(Some(i64::MIN)),
+             ScalarValue::DurationMillisecond(Some(i64::MIN)),

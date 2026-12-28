@@ -1,0 +1,182 @@
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1648,7 +1648,7 @@
+             CurrentRow => continue,
+         };
+         if let Some(offset) = offset
+-            && let Some(rounded) = round_offset(offset, value, key_type, up)
++            && let Some(rounded) = round_offset(offset, value, key_type, up)?
+         {
+             // An offset that is rounded up can need another digit
+             *value = coerce_scalar_range_aware(&value.data_type(), &rounded)?;
+@@ -1731,6 +1731,58 @@
+     }
+ }
+ 
++/// Round an interval's sub-day field to the key resolution. The next whole
++/// second after i64::MAX nanoseconds is a valid distance in timestamp seconds
++/// even though it cannot be represented by that field alone.
++fn round_time<T: Into<i64> + TryFrom<i128>>(
++    key_type: &DataType,
++    days: i32,
++    value: T,
++    nanos_per_value: i64,
++    up: bool,
++) -> Result<Option<(i32, T)>> {
++    const DAY: i64 = SECONDS_IN_DAY * 1_000_000_000;
++    let unit = match key_type {
++        DataType::Date32 | DataType::Date64 => DAY,
++        DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
++        DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
++        DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
++        _ => return Ok(None),
++    };
++    let unit = i128::from(unit / nanos_per_value);
++    let value: i64 = value.into();
++    let value = i128::from(value);
++    if unit <= 1 || value % unit == 0 {
++        return Ok(None);
++    }
++    let rounded = (value.div_euclid(unit) + i128::from(up)) * unit;
++    if let Ok(part) = T::try_from(rounded) {
++        return Ok(Some((days, part)));
++    }
++
++    // Only carry 24 elapsed hours into calendar days when that is exact.
++    // Across a clock change a local day can be shorter or longer.
++    if let DataType::Timestamp(_, Some(zone)) = key_type
++        && zone.as_ref() != "UTC"
++        && !zone.starts_with(['+', '-'])
++    {
++        return plan_err!(
++            "Cannot carry a rounded RANGE offset into calendar days in {zone}"
++        );
++    }
++    let carry = if rounded < 0 { -1 } else { 1 };
++    let days = days.checked_add(carry).ok_or_else(|| {
++        plan_datafusion_err!("Rounded RANGE offset exceeds the interval day limit")
++    })?;
++    let rest = rounded - i128::from(carry) * i128::from(DAY / nanos_per_value);
++    let part = T::try_from(rest).map_err(|_| {
++        internal_datafusion_err!(
++            "Rounded RANGE offset still exceeds its field after carrying a day"
++        )
++    })?;
++    Ok(Some((days, part)))
++}
++
+ /// Rounds `offset` to a multiple of the smallest distance between two values of
+ /// `key_type`. Returns `None` if it is one, or if the type has no such distance.
+ /// `coerced` is the offset after its coercion, which rounds decimals to nearest.
+@@ -1739,49 +1791,30 @@
+     coerced: &ScalarValue,
+     key_type: &DataType,
+     up: bool,
+-) -> Option<ScalarValue> {
+-    let round = |value: i256, unit: i256| {
+-        let remainder = value.checked_rem(unit)?;
+-        if remainder == i256::ZERO {
+-            return None;
+-        }
+-        let toward_zero = value.checked_sub(remainder)?;
+-        match (up, remainder.is_negative()) {
+-            (true, false) => toward_zero.checked_add(unit),
+-            (false, true) => toward_zero.checked_sub(unit),
+-            _ => Some(toward_zero),
+-        }
+-    };
+-    let round_time = |value: i64, nanos_per_value: i64| {
+-        let unit = match key_type {
+-            DataType::Date32 | DataType::Date64 => SECONDS_IN_DAY * 1_000_000_000,
+-            DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+-            DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+-            DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+-            _ => return None,
+-        };
+-        let unit = i256::from_i128(i128::from(unit / nanos_per_value));
+-        round(i256::from_i128(i128::from(value)), unit)?.to_i128()
+-    };
+-    match coerced {
++) -> Result<Option<ScalarValue>> {
++    Ok(match coerced {
+         value if value.is_null() => None,
+         ScalarValue::IntervalMonthDayNano(Some(offset)) => {
+-            let nanos = i64::try_from(round_time(offset.nanoseconds, 1)?).ok()?;
+-            let rounded = IntervalMonthDayNano::new(offset.months, offset.days, nanos);
+-            Some(ScalarValue::IntervalMonthDayNano(Some(rounded)))
++            round_time(key_type, offset.days, offset.nanoseconds, 1, up)?.map(
++                |(days, nanos)| {
++                    let interval = IntervalMonthDayNano::new(offset.months, days, nanos);
++                    ScalarValue::IntervalMonthDayNano(Some(interval))
++                },
++            )
+         }
+         ScalarValue::IntervalDayTime(Some(offset)) => {
+-            let millis = round_time(i64::from(offset.milliseconds), 1_000_000)?;
+-            let rounded = IntervalDayTime::new(offset.days, i32::try_from(millis).ok()?);
+-            Some(ScalarValue::IntervalDayTime(Some(rounded)))
+-        }
+-        _ => {
+-            let scale = decimal_scale(key_type)?;
++            round_time(key_type, offset.days, offset.milliseconds, 1_000_000, up)?.map(
++                |(days, millis)| {
++                    ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(days, millis)))
++                },
++            )
++        }
++        _ => decimal_scale(key_type).and_then(|scale| {
+             let rounded = decimal_bound(offset, scale, up)?;
+             let precision = DECIMAL256_MAX_PRECISION;
+             Some(ScalarValue::Decimal256(Some(rounded), precision, scale))
+-        }
+-    }
++        }),
++    })
+ }
+ 
+ // Coerces the given `window_frame` to use appropriate natural types.
+@@ -2427,6 +2460,44 @@
+         let (_, end) = coerce(&integer, Preceding(digit(1)), Preceding(tiny))?;
+         assert_eq!(end, Preceding(digit(1)));
+ 
++        // Rounding away from zero crosses the sub-day field limit.
++        let seconds = DataType::Timestamp(TimeUnit::Second, None);
++        let time = |days, nanos| {
++            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
++                0, days, nanos,
++            )))
++        };
++        check(
++            &seconds,
++            "9223372036854775807 nanoseconds",
++            time(0, 9_223_372_036_000_000_000),
++            time(1, 9_223_285_637_000_000_000),
++        )?;
++        check(
++            &seconds,
++            "-9223372036854775807 nanoseconds",
++            time(-1, -9_223_285_637_000_000_000),
++            time(0, -9_223_372_036_000_000_000),
++        )?;
++        let round_up = |key: &DataType, offset| {
++            coerce(key, Following(offset), Following(ScalarValue::Null))
++        };
++        let millis = |days, ms| {
++            ScalarValue::IntervalDayTime(Some(arrow::datatypes::IntervalDayTime::new(
++                days, ms,
++            )))
++        };
++        assert_eq!(
++            round_up(&seconds, millis(0, i32::MAX))?.0,
++            Following(millis(1, 2_061_084_000))
++        );
++        let melbourne =
++            DataType::Timestamp(TimeUnit::Second, Some("Australia/Melbourne".into()));
++        let err = round_up(&melbourne, time(0, i64::MAX)).unwrap_err();
++        assert!(err.to_string().contains("calendar days"));
++        let err = round_up(&seconds, time(i32::MAX, i64::MAX)).unwrap_err();
++        assert!(err.to_string().contains("day limit"));
++
+         let interval = |days, nanos| {
+             let value = IntervalMonthDayNano::new(1, days, nanos);
+             ScalarValue::IntervalMonthDayNano(Some(value))

@@ -1,0 +1,477 @@
+{
+  "rows": 100000,
+  "batch": 8192,
+  "partitions": 1,
+  "source_sha256": "1b7d00abca7f889860e1adb56cd651cbb8b5ef71ba843d0aa85d90db9f3aa17a",
+  "sql_sha256": "d190d95265f4ac854e2a6829d172e7819bd433e3e32254d371a00ec3f076f04a",
+  "qcs": {
+    "stock": "2c9c69b505a3e9f4a92acb75e397dfb2b20da363be0459ec1701ce602f649666",
+    "candidate": "6b3f053253d3a921c21fd507702e5e1d241027329265ffdea8acdad528c39bd3"
+  },
+  "time_ms": {
+    "variance_512": {
+      "stock": {
+        "median": 9.909,
+        "samples": [
+          9.944666999999999,
+          9.897167,
+          9.797167,
+          10.081292,
+          9.917957999999999,
+          9.9005
+        ]
+      },
+      "candidate": {
+        "median": 12.547,
+        "samples": [
+          12.775749999999999,
+          13.036875,
+          12.566333,
+          12.348917,
+          12.526874999999999,
+          12.4415
+        ]
+      },
+      "extra_ms": 2.638
+    },
+    "pair_512": {
+      "stock": {
+        "median": 23.068,
+        "samples": [
+          22.298875,
+          22.040542,
+          22.673624999999998,
+          23.685834,
+          23.461958,
+          23.723
+        ]
+      },
+      "candidate": {
+        "median": 26.619,
+        "samples": [
+          28.015082999999997,
+          28.197125,
+          27.128207999999997,
+          26.110249999999997,
+          25.994083,
+          25.927374999999998
+        ]
+      },
+      "extra_ms": 3.551
+    },
+    "nine_512": {
+      "stock": {
+        "median": 119.983,
+        "samples": [
+          118.62275,
+          118.173875,
+          121.72720799999999,
+          122.494417,
+          121.02,
+          118.94520899999999
+        ]
+      },
+      "candidate": {
+        "median": 239.737,
+        "samples": [
+          243.711625,
+          241.59279099999998,
+          242.311542,
+          237.87854099999998,
+          237.88079199999999,
+          237.391458
+        ]
+      },
+      "extra_ms": 119.754
+    },
+    "variance_8192": {
+      "stock": {
+        "median": 10.018,
+        "samples": [
+          10.326834,
+          10.390082999999999,
+          10.263290999999999,
+          9.772791,
+          9.758625,
+          9.59975
+        ]
+      },
+      "candidate": {
+        "median": 12.511,
+        "samples": [
+          12.486625,
+          13.370209,
+          12.535292,
+          12.557791,
+          12.464915999999999,
+          12.471582999999999
+        ]
+      },
+      "extra_ms": 2.493
+    },
+    "pair_8192": {
+      "stock": {
+        "median": 22.431,
+        "samples": [
+          23.203125,
+          23.246958,
+          23.271583,
+          21.548208,
+          21.595125,
+          21.659
+        ]
+      },
+      "candidate": {
+        "median": 25.986,
+        "samples": [
+          26.529332999999998,
+          26.625833,
+          26.005084,
+          25.967375,
+          25.934416,
+          25.828457999999998
+        ]
+      },
+      "extra_ms": 3.555
+    },
+    "nine_8192": {
+      "stock": {
+        "median": 118.347,
+        "samples": [
+          121.320375,
+          119.045666,
+          113.95495799999999,
+          117.648709,
+          120.79074999999999,
+          116.67691699999999
+        ]
+      },
+      "candidate": {
+        "median": 328.946,
+        "samples": [
+          328.946916,
+          328.945208,
+          335.240708,
+          328.118292,
+          327.311542,
+          334.27275
+        ]
+      },
+      "extra_ms": 210.599
+    }
+  },
+  "answers": {
+    "variance_512": {
+      "stock": {
+        "counts": {
+          "var_pop(x)": {
+            "exact": 111,
+            "over_1ulp": 99694,
+            "over_1ppm_after_expiry": 99488,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3325.4092007644886,
+              4.722366482869645e+21
+            ]
+          }
+        },
+        "sha256": "011735d6c1bbda88d3c1307da70953771d21cb0dc1179e35738671aedc2094cb"
+      },
+      "candidate": {
+        "counts": {
+          "var_pop(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3325.4092007644886,
+              3325.4092007644886
+            ]
+          }
+        },
+        "sha256": "289d17718fc577f7de32d8a6d4a81b781c1a6fd797b48d0e02dafc86069865c8"
+      }
+    },
+    "pair_512": {
+      "stock": {
+        "counts": {
+          "sum(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 99488,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              512000000146.92,
+              511998689280.0
+            ]
+          },
+          "avg(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 99488,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.2869531,
+              999997440.0
+            ]
+          }
+        },
+        "sha256": "3893389ab1c5de60e443cef8b23f03214ba3150ed8b87b39a62749b3522d2433"
+      },
+      "candidate": {
+        "counts": {
+          "sum(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              512000000146.92,
+              512000000146.92
+            ]
+          },
+          "avg(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.2869531,
+              1000000000.2869531
+            ]
+          }
+        },
+        "sha256": "968b94c9addf89f0c1d123630c5bdf949f9e350b650749dd379d651343288ffa"
+      }
+    },
+    "nine_512": {
+      "stock": {
+        "counts": {
+          "sum(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 99488,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              512000000146.92,
+              511998689280.0
+            ]
+          },
+          "avg(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 99488,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.2869531,
+              999997440.0
+            ]
+          },
+          "var_pop(x)": {
+            "exact": 111,
+            "over_1ulp": 99694,
+            "over_1ppm_after_expiry": 99488,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3325.4092007644886,
+              4.722366482869645e+21
+            ]
+          }
+        },
+        "sha256": "d590b9722169e88a701207774e5897a119944a09297aaf3db006c8572f7345d1"
+      },
+      "candidate": {
+        "counts": {
+          "sum(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              512000000146.92,
+              512000000146.92
+            ]
+          },
+          "avg(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.2869531,
+              1000000000.2869531
+            ]
+          },
+          "var_pop(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3325.4092007644886,
+              3325.4092007644886
+            ]
+          }
+        },
+        "sha256": "fefe3af91983d1d3aa7e29ba7ef4db1c59ee71a63b104fd87cda29743febca74"
+      }
+    },
+    "variance_8192": {
+      "stock": {
+        "counts": {
+          "var_pop(x)": {
+            "exact": 212,
+            "over_1ulp": 99242,
+            "over_1ppm_after_expiry": 91808,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3333.0059819318653,
+              1.3281655733070877e+21
+            ]
+          }
+        },
+        "sha256": "e647f21cb831ce96965e59b9a0d8ee1af4d2ec3e9ed4402156df9b2f843286f0"
+      },
+      "candidate": {
+        "counts": {
+          "var_pop(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3333.0059819318653,
+              3333.0059819318653
+            ]
+          }
+        },
+        "sha256": "9cf1e7da359976ab2da606667fc409bf355627479095b63b0e4187653397cc08"
+      }
+    },
+    "pair_8192": {
+      "stock": {
+        "counts": {
+          "sum(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 91808,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              8192000000404.95,
+              8191979028480.0
+            ]
+          },
+          "avg(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 91808,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.0494324,
+              999997440.0
+            ]
+          }
+        },
+        "sha256": "07c36d6676e1d60a3cf495ae88aa7fb9f9796c1d84421359e06c42465b1c4ad3"
+      },
+      "candidate": {
+        "counts": {
+          "sum(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              8192000000404.95,
+              8192000000404.95
+            ]
+          },
+          "avg(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.0494324,
+              1000000000.0494324
+            ]
+          }
+        },
+        "sha256": "1eb084214a54e0c325cce98573b45b3ae39d3e820db283485efd9eb17255cbe5"
+      }
+    },
+    "nine_8192": {
+      "stock": {
+        "counts": {
+          "sum(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 91808,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              8192000000404.95,
+              8191979028480.0
+            ]
+          },
+          "avg(x)": {
+            "exact": 4,
+            "over_1ulp": 99990,
+            "over_1ppm_after_expiry": 91808,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.0494324,
+              999997440.0
+            ]
+          },
+          "var_pop(x)": {
+            "exact": 212,
+            "over_1ulp": 99242,
+            "over_1ppm_after_expiry": 91808,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3333.0059819318653,
+              1.3281655733070877e+21
+            ]
+          }
+        },
+        "sha256": "5a0d5bd32c1b9f8c4a6eb573ef2efd26bd24cbc34fecbb4b6bfa84bdbb548d80"
+      },
+      "candidate": {
+        "counts": {
+          "sum(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              8192000000404.95,
+              8192000000404.95
+            ]
+          },
+          "avg(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              1000000000.0494324,
+              1000000000.0494324
+            ]
+          },
+          "var_pop(x)": {
+            "exact": 100000,
+            "over_1ulp": 0,
+            "over_1ppm_after_expiry": 0,
+            "nonfinite": 0,
+            "first_after_expiry": [
+              3333.0059819318653,
+              3333.0059819318653
+            ]
+          }
+        },
+        "sha256": "1950aa7bc7253f2d429a62d1b8020225afc6141bc7b199736beb38c33832d1f4"
+      }
+    }
+  }
+}

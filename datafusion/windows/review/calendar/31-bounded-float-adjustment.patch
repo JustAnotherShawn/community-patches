@@ -1,0 +1,73 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 75c51fd..7a37236 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1685,13 +1685,10 @@ fn round_frame_offsets(
+     while let DataType::Dictionary(_, value_type) = key_type {
+         key_type = value_type;
+     }
+-    // Short decimal spellings keep 0.7 + 0.1 at 0.8. At large magnitudes
+-    // forcing six or fifteen digits can discard entire keys. Keep exact
+-    // integers. Use the shorter value only within one source step and
+-    // when the precision budget still has room for a fractional digit.
+-    // The noise of a calculation can be many float steps wide: 1.1 - 1.0 is
+-    // 0.10000000000000009. If the float is precise enough, count in steps of
+-    // the key and keep only a few decimals of a step.
++    // Allow for small errors in computed offsets (1.1 - 1.0 is six
++    // representable values above 0.1). Bound the adjustment in terms of
++    // the input too. On a scale -8 key, 1.25 is only 0.0000000125 of a
++    // step, but changing it to zero admits every peer of the current row.
+     let scale = decimal_scale(key_type).unwrap_or(0);
+     let decimal_text = |v: f64, low: f64, high: f64, digits: u32, decimals: i32| {
+         if v.fract() == 0.0 {
+@@ -1700,7 +1697,22 @@ fn round_frame_offsets(
+         let unit = 10_f64.powi(scale.into());
+         if (high - low) * unit < 0.5 * 10_f64.powi(-decimals) {
+             let steps = v * unit;
+-            return format!("{steps:.*}e{}", decimals as usize, -i16::from(scale)).into();
++            let text = format!("{steps:.*}e{}", decimals as usize, -i16::from(scale));
++            if let Ok(x) = text.parse::<f64>()
++                && x != 0.0
++            {
++                // Cap the relative change at one part in 10^12 (10^6 for
++                // Float32). This still covers cancellation such as
++                // (0.1 + 100.1) - 100.1. A widened Float32 can carry
++                // Float32 noise around a fraction such as 0.1. Do not use
++                // that larger allowance to snap to an exact Float32 key.
++                let single = digits == f32::DIGITS
++                    || (f64::from(v as f32) == v && f64::from(x as f32) != x);
++                let limit = if single { 1e-6 } else { 1e-12 };
++                if (x - v).abs() <= limit * v.abs() {
++                    return text.into();
++                }
++            }
+         }
+         let short = format!("{v:.*e}", digits as usize - 1);
+         if let Ok(x) = short.parse::<f64>()
+@@ -2761,6 +2773,7 @@ mod test {
+             (0.1 + 0.2, 3),
+             (4e9 + 2.0, 40_000_000_020),
+             (1.1 - 1.0, 1),
++            ((0.1 + 100.1) - 100.1, 1),
+             ((0..60).map(|_| 0.1).sum::<f64>(), 60),
+             (f64::from(1.1_f32 - 1.0_f32), 1),
+         ] {
+@@ -2772,6 +2785,18 @@ mod test {
+                 (Preceding(exact.clone()), Following(exact))
+             );
+         }
++        // A positive offset smaller than the key spacing still excludes
++        // peers at the near end. Exact values just above one exclude 1.
++        for (scale, value, up) in [
++            (-8, ScalarValue::from(1.25_f64), 1),
++            (-4, ScalarValue::from(1.25_f32), 1),
++            (0, ScalarValue::from(1.0_f64 + 2_f64.powi(-25)), 2),
++            (0, ScalarValue::from(1.0_f32 + 2_f32.powi(-15)), 2),
++        ] {
++            let key = DataType::Decimal128(20, scale);
++            let (_, end) = coerce(&key, Preceding(ScalarValue::Null), Preceding(value))?;
++            assert_eq!(end, Preceding(ScalarValue::Decimal128(Some(up), 20, scale)));
++        }
+         // Two calculations of the same offset are not in the wrong order
+         let same = [1.2 - 1.0, 0.2].map(ScalarValue::from);
+         for [far, near] in [[&same[0], &same[1]], [&same[1], &same[0]]] {

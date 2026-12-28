@@ -1,0 +1,4 @@
+# Keep the byte checks reproducible in checkouts on every platform.
+* text eol=lf
+# A diff can end with a blank context row carrying its mandatory leading space.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof

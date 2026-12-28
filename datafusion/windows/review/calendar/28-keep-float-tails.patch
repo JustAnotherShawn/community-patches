@@ -1,0 +1,95 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 1422683..d5dd371 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1685,19 +1685,49 @@ fn round_frame_offsets(
+     while let DataType::Dictionary(_, value_type) = key_type {
+         key_type = value_type;
+     }
+-    // A float stands for the decimal digits that it can hold. More digits are
+-    // noise: `0.7 + 0.1` is 0.7999999999999999, and must not become 0.7.
+-    let offsets = &offsets.clone().map(|offset| {
+-        offset.map(|offset| match offset {
+-            ScalarValue::Float32(Some(v)) if v.is_finite() => {
+-                format!("{v:.*e}", f32::DIGITS as usize - 1).into()
+-            }
+-            ScalarValue::Float64(Some(v)) if v.is_finite() => {
+-                format!("{v:.*e}", f64::DIGITS as usize - 1).into()
+-            }
+-            offset => offset,
+-        })
+-    });
++    // Short decimal spellings keep 0.7 + 0.1 at 0.8. At large magnitudes
++    // forcing six or fifteen digits can discard entire keys. Keep exact
++    // integers. Use the shorter value only within one source step and
++    // when the precision budget still has room for a fractional digit.
++    fn decimal_text(v: f64, low: f64, high: f64, digits: u32) -> ScalarValue {
++        if v.fract() == 0.0 {
++            return format!("{v:.0}").into();
++        }
++        let short = format!("{v:.*e}", digits as usize - 1);
++        if let Ok(x) = short.parse::<f64>()
++            && x.abs() < 10_f64.powi(digits as i32 - 1)
++            && (low..=high).contains(&x)
++        {
++            return short.into();
++        }
++        // Above one, the significand fits in 53 fractional decimal places.
++        // A shorter spelling can turn a large, exact .25 into .3.
++        if v.abs() >= 1.0 {
++            format!("{v:.53}").into()
++        } else {
++            v.to_string().into()
++        }
++    }
++    let decimal_offsets;
++    let offsets = if key_type.is_decimal() {
++        decimal_offsets = offsets.clone().map(|offset| {
++            offset.map(|offset| match offset {
++                ScalarValue::Float32(Some(v)) if v.is_finite() => decimal_text(
++                    v.into(),
++                    v.next_down().into(),
++                    v.next_up().into(),
++                    f32::DIGITS,
++                ),
++                ScalarValue::Float64(Some(v)) if v.is_finite() => {
++                    decimal_text(v, v.next_down(), v.next_up(), f64::DIGITS)
++                }
++                offset => offset,
++            })
++        });
++        &decimal_offsets
++    } else {
++        offsets
++    };
+     let written = [&frame.start_bound, &frame.end_bound].map(frame_offset);
+     let written = written.map(|offset| offset.cloned());
+     let bounds = [
+@@ -2748,6 +2778,27 @@ mod test {
+                 Following(ScalarValue::new_interval_mdn(0, 0, -1_000_000_000))
+             )
+         );
++        // A single rounding step below 1.0 still represents 1.0 under
++        // the short-decimal convention, just like 0.7 + 0.1 above.
++        let below = ScalarValue::from(1.0_f64.next_down());
++        assert_eq!(
++            coerce(&whole, Preceding(below.clone()), Preceding(below))?,
++            coerce(&whole, sub("1"), sub("1"))?
++        );
++        // Exactly representable tails beyond six and fifteen significant digits.
++        for (v, text) in [
++            (ScalarValue::from(100000.125_f32), "100000.125"),
++            (
++                ScalarValue::from(100000000000000.125_f64),
++                "100000000000000.125",
++            ),
++        ] {
++            let key = DataType::Decimal128(24, 0);
++            assert_eq!(
++                coerce(&key, Preceding(v.clone()), Preceding(v))?,
++                coerce(&key, sub(text), sub(text))?
++            );
++        }
+         // Date fields at their minimum cannot be negated. A common
+         // calendar part can still be removed from a sub-second gap.
+         for gap in [

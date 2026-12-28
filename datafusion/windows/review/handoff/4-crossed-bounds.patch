@@ -1,0 +1,80 @@
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -221,7 +221,7 @@
+         length: usize,
+         idx: usize,
+     ) -> Result<Range<usize>> {
+-        match self {
++        let range = match self {
+             WindowFrameContext::Rows(window_frame) => {
+                 Self::calculate_range_rows(window_frame, length, idx)
+             }
+@@ -245,7 +245,11 @@
+                 window_frame,
+                 state,
+             } => state.calculate_range(window_frame, range_columns, length, idx),
+-        }
++        }?;
++        // The start can be past the end even if the bounds look ordered. The day
++        // that is `1 MONTH PRECEDING` 1 March is after `30 DAY PRECEDING` it.
++        // Such a frame is empty, and callers subtract its start from its end.
++        Ok(range.start.min(range.end)..range.end)
+     }
+ 
+     /// This function calculates beginning/ending indices for the frame of the current row.
+@@ -1410,6 +1414,55 @@
+     }
+ 
+     #[test]
++    fn start_after_end_is_an_empty_frame() -> Result<()> {
++        use arrow::array::Date32Array;
++        use arrow::datatypes::IntervalMonthDayNano;
++
++        let interval = |months, days| {
++            WindowFrameBound::Preceding(ScalarValue::IntervalMonthDayNano(Some(
++                IntervalMonthDayNano::new(months, days, 0),
++            )))
++        };
++        let frame = WindowFrame::new_bounds(
++            WindowFrameUnits::Range,
++            interval(1, 0),
++            interval(0, 30),
++        );
++        let mut context =
++            WindowFrameContext::new(Arc::new(frame), vec![SortOptions::default()]);
++        // 2025-01-29, 01-30, 01-31, 02-01, 03-01, 03-02 and 03-03
++        let days: ArrayRef = Arc::new(Date32Array::from(vec![
++            20117, 20118, 20119, 20120, 20148, 20149, 20150,
++        ]));
++        let mut last = 0..0;
++        for (idx, expected) in [0..0, 0..0, 0..0, 0..0, 2..2, 3..3, 4..4]
++            .into_iter()
++            .enumerate()
++        {
++            last = context.calculate_range(&[Arc::clone(&days)], &last, 7, idx)?;
++            assert_eq!(last, expected, "row {idx}");
++        }
++
++        // Only an API caller can write bounds that are always in reverse
++        let bound = |n| ScalarValue::UInt64(Some(n));
++        for units in [WindowFrameUnits::Rows, WindowFrameUnits::Groups] {
++            let frame = WindowFrame::new_bounds(
++                units,
++                WindowFrameBound::Following(bound(2)),
++                WindowFrameBound::Preceding(bound(1)),
++            );
++            let mut context =
++                WindowFrameContext::new(Arc::new(frame), vec![SortOptions::default()]);
++            let mut last = 0..0;
++            for idx in 0..7 {
++                last = context.calculate_range(&[Arc::clone(&days)], &last, 7, idx)?;
++                assert_eq!(last, idx..idx, "{units:?} row {idx}");
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
+     fn groups_offset_larger_than_partition_does_not_wrap() -> Result<()> {
+         let cols: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(vec![1, 2, 3]))];
+         let huge = WindowFrameBound::Following(ScalarValue::UInt64(Some(u64::MAX)));

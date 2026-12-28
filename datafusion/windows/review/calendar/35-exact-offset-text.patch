@@ -1,0 +1,52 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 0b8341b..c530537 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1763,14 +1763,23 @@ fn round_frame_offsets(
+             && let [Some(left), Some(right)] = offsets
+             && (left.data_type().is_floating() || right.data_type().is_floating())
+         {
++            // The shortest round-trip text is not always the exact
++            // decimal value. For a finite binary64, exponent E (biased)
++            // gives a last bit worth 2^(max(E, 1) - 1023 - 52). Keeping
++            // that many fractional places for a negative power is exact.
++            let exact = |v: f64| {
++                let exponent = ((v.to_bits() >> 52) & 0x7ff) as usize;
++                let places = if v.fract() == 0.0 {
++                    0
++                } else {
++                    1075_usize.saturating_sub(exponent.max(1))
++                };
++                ScalarValue::from(format!("{v:.places$}"))
++            };
+             let original = |value: &ScalarValue| match value {
+-                ScalarValue::Float16(Some(x)) => {
+-                    ScalarValue::from(x.to_f64().to_string())
+-                }
+-                ScalarValue::Float32(Some(x)) => {
+-                    ScalarValue::from(f64::from(*x).to_string())
+-                }
+-                ScalarValue::Float64(Some(x)) => ScalarValue::from(x.to_string()),
++                ScalarValue::Float16(Some(x)) => exact(x.to_f64()),
++                ScalarValue::Float32(Some(x)) => exact(f64::from(*x)),
++                ScalarValue::Float64(Some(x)) => exact(*x),
+                 _ => value.clone(),
+             };
+             let (x, y) = (original(left), original(right));
+@@ -2852,6 +2861,16 @@ mod test {
+             let (_, b) = coerce(&whole, Preceding(near), Preceding(far))?;
+             assert!(matches!(b, Preceding(_)));
+         }
++        // The exact spelling and its binary value are the same offset.
++        // The nearest shorter decimal strings can lie on either side.
++        let equal_key = DataType::Decimal128(20, 1);
++        let x = ScalarValue::from(791.0_f64 + 3.0 / 1_048_576.0);
++        let text = ScalarValue::from("791.00000286102294921875");
++        for [far, near] in [[&text, &x], [&x, &text]] {
++            let (_, b) =
++                coerce(&equal_key, Preceding(far.clone()), Preceding(near.clone()))?;
++            assert!(matches!(b, Following(_)));
++        }
+         // Two calculations of the same offset are not in the wrong order
+         let same = [1.2 - 1.0, 0.2].map(ScalarValue::from);
+         for [far, near] in [[&same[0], &same[1]], [&same[1], &same[0]]] {

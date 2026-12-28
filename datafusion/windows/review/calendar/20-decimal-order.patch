@@ -1,0 +1,93 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 745f260..763e636 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1606,6 +1606,44 @@ fn frame_offset(bound: &WindowFrameBound) -> Option<&ScalarValue> {
+     }
+ }
+ 
++/// Compare two validated decimal offsets that cast to the same key.
++fn ordered_decimal_offsets(far: &ScalarValue, near: &ScalarValue) -> Option<bool> {
++    if far.data_type().is_decimal() && far.data_type() == near.data_type() {
++        return Some(far >= near);
++    }
++    // Compare normalized significands without a fixed precision limit.
++    // Exponents shift the decimal point without creating padding.
++    fn parts(value: &ScalarValue) -> Option<(bool, i128, String)> {
++        let text = value.try_as_str()??.trim_ascii();
++        let unsigned = text.trim_start_matches(['+', '-']);
++        let (mantissa, power) = match unsigned.split_once(['e', 'E']) {
++            Some((m, e)) => (m, i128::from(e.parse::<i64>().ok()?)),
++            None => (unsigned, 0),
++        };
++        let point = mantissa.find('.').unwrap_or(mantissa.len());
++        let digits = mantissa.replace('.', "");
++        let significant = digits.trim_start_matches('0');
++        if significant.is_empty() {
++            return Some((false, i128::MIN, String::new()));
++        }
++        let leading = digits.len() - significant.len();
++        let size = power + i128::try_from(point).ok()? - i128::try_from(leading).ok()?;
++        Some((
++            text.starts_with('-'),
++            size,
++            significant.trim_end_matches('0').to_owned(),
++        ))
++    }
++    let (fneg, fsize, fdigits) = parts(far)?;
++    let (nneg, nsize, ndigits) = parts(near)?;
++    Some(match (fneg, nneg) {
++        (false, true) => true,
++        (true, false) => false,
++        (false, false) => (fsize, fdigits) >= (nsize, ndigits),
++        (true, true) => (fsize, fdigits) <= (nsize, ndigits),
++    })
++}
++
+ /// Rounds the offsets of a RANGE frame that are finer than the keys can be, such
+ /// as 12 hours for a date or 0.05 for a decimal with one digit. `offsets` are the
+ /// offsets of `frame` before their coercion to the type of the key.
+@@ -1672,14 +1710,26 @@ fn round_frame_offsets(
+             rounded_any = true;
+         }
+     }
+-    if ordered && rounded_any {
++    if rounded_any {
+         let crossed = match (&frame.start_bound, &frame.end_bound) {
+             (Preceding(far), Preceding(near)) | (Following(near), Following(far)) => {
+                 far < near
+             }
+             _ => false,
+         };
+-        if offsets[0] == offsets[1] || crossed {
++        let ordered = ordered
++            || (crossed
++                && key_type.is_decimal()
++                && match (&frame.start_bound, offsets) {
++                    (Preceding(_), [Some(first), Some(last)]) => {
++                        ordered_decimal_offsets(first, last) == Some(true)
++                    }
++                    (Following(_), [Some(first), Some(last)]) => {
++                        ordered_decimal_offsets(last, first) == Some(true)
++                    }
++                    _ => false,
++                });
++        if ordered && (offsets[0] == offsets[1] || crossed) {
+             // No finite key lies in the gap. Start one tick after the row
+             // and end at the row. NULL keys still retain their NULL peers.
+             let back = match key_type {
+@@ -2534,6 +2584,14 @@ mod test {
+             coerce(&key, sub("0.03"), sub("0.07"))?,
+             (Preceding(decimal(0)), Preceding(decimal(1)))
+         );
++        for (far, near) in [("0.04", "0.01"), ("3e-2", "0.020"), ("-0.01", "-4e-2")] {
++            assert_eq!(
++                coerce(&key, sub(far), sub(near))?,
++                (Preceding(decimal(-1)), CurrentRow)
++            );
++            let (_, to) = coerce(&key, sub(near), sub(far))?;
++            assert_ne!(to, CurrentRow);
++        }
+         check(&key, "0.05", decimal(0), decimal(1))?;
+         check(&key, "1.25", decimal(12), decimal(13))?;
+         check(&key, "-1.25", decimal(-13), decimal(-12))?;

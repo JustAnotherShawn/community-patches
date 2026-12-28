@@ -1,0 +1,230 @@
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -15,10 +15,12 @@
+ use arrow::{
+     array::ArrayRef,
+     compute::{SortOptions, concat, concat_batches},
+-    datatypes::{DataType, SchemaRef, TimeUnit},
++    datatypes::{DataType, SchemaRef},
+     record_batch::RecordBatch,
+ };
+-use chrono::{DateTime, Days, MappedLocalTime, Months, NaiveDateTime, Offset, TimeZone};
++use chrono::{
++    DateTime, MappedLocalTime, NaiveDateTime, Offset, TimeDelta, TimeZone, Utc,
++};
+ use datafusion_common::{
+     DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
+     utils::{
+@@ -495,19 +497,6 @@
+         }
+         _ => false,
+     }
+-}
+-
+-/// Whether the type has values that Arrow's calendar cannot represent.
+-fn is_date_with_wider_range(key: &ScalarValue) -> bool {
+-    matches!(
+-        key.data_type(),
+-        DataType::Date32
+-            | DataType::Date64
+-            | DataType::Timestamp(
+-                TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
+-                _
+-            )
+-    )
+ }
+ 
+ /// The months, days and nanoseconds of an interval that is not NULL
+@@ -527,7 +516,7 @@
+ /// Shift a date or timestamp that is outside Arrow's calendar, or whose target
+ /// is, with the same steps and rounding: months, then days, then nanoseconds.
+ /// Returns `Some(None)` if the target does not fit the type, and `None` if
+-/// `key` is not a date or if its time zone has no rules for a date that far away.
++/// `key` is not a date.
+ fn shift_date(
+     key: &ScalarValue,
+     delta: &ScalarValue,
+@@ -603,42 +592,49 @@
+ /// of `zone`. Unlike Arrow, this has an answer when a step arrives at a time that
+ /// a clock change skips or repeats: the time keeps the offset from before a
+ /// skipped hour, and the second of two equal times is taken, like PostgreSQL.
++/// It also has one for times outside chrono's calendar. No zone has a clock change
++/// near the ends of that calendar, so the offset there also holds beyond them.
+ fn shift_local_time(nanos: i128, zone: &str, months: i128, days: i128) -> Option<i128> {
+     const SECOND_NANOS: i128 = 1_000_000_000;
++    const DAY_NANOS: i128 = 86_400 * SECOND_NANOS;
++    // Leave room for a local offset and for the day before
++    const MARGIN: i64 = 3 * 86_400;
+ 
+     let zone = zone.parse::<Tz>().ok()?;
+-    let seconds = i64::try_from(nanos.div_euclid(SECOND_NANOS)).ok()?;
+-    let subsecond = u32::try_from(nanos.rem_euclid(SECOND_NANOS)).ok()?;
+-    let mut time = DateTime::from_timestamp(seconds, subsecond)?.with_timezone(&zone);
+-    let resolve = |local: NaiveDateTime| match zone.from_local_datetime(&local) {
+-        MappedLocalTime::Single(time) => Some(time),
+-        MappedLocalTime::Ambiguous(_, second) => Some(second),
+-        MappedLocalTime::None => {
++    let nearest_in_calendar = |nanos: i128| -> Option<NaiveDateTime> {
++        let min = i128::from(DateTime::<Utc>::MIN_UTC.timestamp() + MARGIN);
++        let max = i128::from(DateTime::<Utc>::MAX_UTC.timestamp() - MARGIN);
++        let seconds = nanos.div_euclid(SECOND_NANOS).clamp(min, max);
++        let time = DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0)?;
++        Some(time.naive_utc())
++    };
++    let offset_nanos = |time: &NaiveDateTime| {
++        let offset = zone.offset_from_utc_datetime(time).fix();
++        i128::from(offset.local_minus_utc()) * SECOND_NANOS
++    };
++    // Shift the local day, and return to UTC
++    let shift = |nanos: i128, shift_day: &dyn Fn(i128) -> i128| {
++        let local = nanos + offset_nanos(&nearest_in_calendar(nanos)?);
++        let day = shift_day(local.div_euclid(DAY_NANOS));
++        let local = day * DAY_NANOS + local.rem_euclid(DAY_NANOS);
++        let time = nearest_in_calendar(local)?;
++        let offset = match zone.offset_from_local_datetime(&time) {
++            MappedLocalTime::Single(offset) | MappedLocalTime::Ambiguous(_, offset) => {
++                i128::from(offset.fix().local_minus_utc()) * SECOND_NANOS
++            }
+             // No clock change skips more than a day
+-            let day_before = local.checked_sub_days(Days::new(1))?;
+-            let offset = zone.offset_from_utc_datetime(&day_before).fix();
+-            Some(zone.from_utc_datetime(&local.checked_sub_offset(offset)?))
+-        }
++            MappedLocalTime::None => offset_nanos(&(time - TimeDelta::days(1))),
++        };
++        Some(local - offset)
+     };
++    let mut time = nanos;
+     if months != 0 {
+-        let n = Months::new(u32::try_from(months.unsigned_abs()).ok()?);
+-        let local = time.naive_utc().checked_add_offset(time.offset().fix())?;
+-        time = resolve(if months > 0 {
+-            local.checked_add_months(n)?
+-        } else {
+-            local.checked_sub_months(n)?
+-        })?;
++        time = shift(time, &|day| add_months_to_epoch_day(day, months))?;
+     }
+     if days != 0 {
+-        let n = Days::new(u64::try_from(days.unsigned_abs()).ok()?);
+-        let local = time.naive_utc().checked_add_offset(time.offset().fix())?;
+-        time = resolve(if days > 0 {
+-            local.checked_add_days(n)?
+-        } else {
+-            local.checked_sub_days(n)?
+-        })?;
++        time = shift(time, &|day| day + days)?;
+     }
+-    Some(i128::from(time.timestamp()) * SECOND_NANOS + i128::from(subsecond))
++    Some(time)
+ }
+ 
+ /// Add months to a number of days since 1970-01-01 in the proleptic Gregorian
+@@ -883,13 +879,7 @@
+             // and most timestamp types, so the target can still be a valid key.
+             Err(e) if range_offset_overflow(&e) => match shift_date(key, delta, add) {
+                 Some(Some(target)) => *key = target,
+-                Some(None) => return Ok(None),
+-                None if interval_parts(delta).is_some()
+-                    && is_date_with_wider_range(key) =>
+-                {
+-                    return Err(e);
+-                }
+-                None => return Ok(None),
++                Some(None) | None => return Ok(None),
+             },
+             Err(e) => return Err(e),
+         }
+@@ -1432,22 +1422,42 @@
+     use super::*;
+ 
+     use arrow::array::{Float64Array, UInt64Array};
+-    use arrow::datatypes::{Field, IntervalMonthDayNano, Schema};
++    use arrow::datatypes::{Field, IntervalMonthDayNano, Schema, TimeUnit};
+ 
+     #[test]
+-    fn civil_shift_checks_local_clock_limits() {
+-        // UTC is still representable, but applying the fixed offset to it
+-        // leaves chrono's calendar before the month or day can be shifted.
+-        let hi = DateTime::<chrono::Utc>::MAX_UTC.timestamp();
+-        let lo = DateTime::<chrono::Utc>::MIN_UTC.timestamp();
+-        for (seconds, zone, months, days) in [(hi, "+01:00", 1, 0), (lo, "-01:00", 0, -1)]
+-        {
+-            let key = ScalarValue::TimestampSecond(Some(seconds), Some(zone.into()));
+-            let delta = ScalarValue::IntervalMonthDayNano(Some(
+-                IntervalMonthDayNano::new(months, days, 0),
+-            ));
+-            assert!(range_offset_target(key, &delta, true).is_err());
++    fn local_days_continue_past_the_calendar() -> Result<()> {
++        use ScalarValue::*;
++        use arrow::datatypes::IntervalMonthDayNano;
++        const DAY: i64 = 86_400;
++
++        let interval = |months, days| {
++            IntervalMonthDayNano(Some(IntervalMonthDayNano::new(months, days, 0)))
++        };
++        // The first and the last second of chrono's calendar in UTC. With an
++        // offset, the local time of a key in it can already be outside it.
++        let hi = DateTime::<Utc>::MAX_UTC.timestamp();
++        let lo = DateTime::<Utc>::MIN_UTC.timestamp();
++        for zone in ["+01:00", "-01:00", "+14:00", "Etc/UTC", "America/New_York"] {
++            let key = |seconds| TimestampSecond(Some(seconds), Some(zone.into()));
++            for from in [hi - DAY, hi, hi + 1, hi + 400 * DAY, i64::MAX - 40 * DAY] {
++                let target = range_offset_target(key(from), &interval(0, 1), true)?;
++                assert_eq!(target, Some(key(from + DAY)), "{zone} {from}");
++                let back = range_offset_target(key(from + DAY), &interval(0, 1), false)?;
++                assert_eq!(back, Some(key(from)), "{zone} {from}");
++            }
++            for from in [lo + DAY, lo, lo - 1, lo - 400 * DAY, i64::MIN + 40 * DAY] {
++                let target = range_offset_target(key(from), &interval(0, 1), false)?;
++                assert_eq!(target, Some(key(from - DAY)), "{zone} {from}");
++            }
++            // From noon on December 31, or 02:00 on January 1, a month has 31 days
++            let noon = hi - 12 * 3_600;
++            let target = range_offset_target(key(noon), &interval(1, 0), true)?;
++            assert_eq!(target, Some(key(noon + 31 * DAY)), "{zone}");
++            // Past the last value of the type
++            let target = range_offset_target(key(i64::MAX), &interval(0, 1), true)?;
++            assert_eq!(target, None);
+         }
++        Ok(())
+     }
+ 
+     #[test]
+@@ -1949,11 +1959,8 @@
+             None
+         );
+ 
+-        // Without a calendar the length of a local day is unknown. Do not guess,
+-        // unless the type ends before the calendar does.
++        // The type ends before the calendar does
+         let zone = Some("America/New_York".into());
+-        let key = TimestampSecond(Some((last + 9) * 86_400), zone.clone());
+-        assert!(range_offset_target(key, &day, true).is_err());
+         let key = TimestampNanosecond(Some(i64::MAX), zone);
+         assert_eq!(range_offset_target(key, &day, true)?, None);
+         Ok(())
+--- a/datafusion/sqllogictest/test_files/window_frame_offsets.slt
++++ b/datafusion/sqllogictest/test_files/window_frame_offsets.slt
+@@ -108,6 +108,21 @@
+ 3 2
+ 4 3
+ 
++# The same in a time zone, with days and months
++query III
++WITH d AS (
++  SELECT id, arrow_cast(arrow_cast(x, 'Timestamp(Microsecond, Some("UTC"))'), 'Timestamp(Microsecond, Some("Europe/Berlin"))') AS k
++  FROM (VALUES (1,0),(2,86400000000),(3,9223372036768375807),(4,9223372036854775807)) AS b(id,x)
++)
++SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW),
++  count(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND INTERVAL '1' MONTH FOLLOWING)
++FROM d ORDER BY id;
++----
++1 1 2
++2 2 1
++3 1 2
++4 2 1
++
+ # Offsets that are always in reverse are still refused
+ query error start bound .* cannot be larger than end bound
+ SELECT count(*) OVER (ORDER BY k RANGE BETWEEN INTERVAL '5' DAY PRECEDING AND INTERVAL '1' MONTH PRECEDING)

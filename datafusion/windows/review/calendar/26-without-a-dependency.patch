@@ -1,0 +1,28 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index f6fa636..ca9b67a 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1732,7 +1732,9 @@ fn round_frame_offsets(
+         // Each was rounded by less than a step, so they are one step apart
+         roundings == 2
+             && is_next_decimal(&rounded)
+-            && ordered_decimal_offsets(&offsets[0], &offsets[1]) == Some(true)
++            // The order is unknown for an exponent beyond i64. Accept the frame:
++            // no key lies between the offsets, whichever is larger.
++            && ordered_decimal_offsets(&offsets[0], &offsets[1]).unwrap_or(true)
+     };
+     if swapped {
+         let [far, near] = rounded;
+@@ -2657,6 +2659,12 @@ mod test {
+                 (Preceding(decimal(down)), Preceding(decimal(down + 1)))
+             );
+         }
++        // Exponents beyond i64
++        let tiny = "1e-9223372036854775809";
++        for near in [tiny, "9e-9223372036854775810"] {
++            let (_, end) = coerce(&key, sub(tiny), sub(near))?;
++            assert!(matches!(end, Following(_)));
++        }
+         // Same order in the original values regardless of the source scale.
+         let tenth = ScalarValue::Decimal128(Some(1), 6, 1);
+         let fifth = ScalarValue::Decimal128(Some(20), 6, 2);

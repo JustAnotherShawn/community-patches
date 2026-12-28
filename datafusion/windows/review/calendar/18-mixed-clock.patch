@@ -1,0 +1,219 @@
+diff --git a/datafusion/expr/src/window_state.rs b/datafusion/expr/src/window_state.rs
+index aeee2d1..a76ee3f 100644
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -743,6 +743,26 @@ pub fn range_offset_steps_back(
+     })
+ }
+ 
++/// Only the outermost second of the i64 nanosecond field can overflow
++/// when rounding a timestamp bound. A civil day cannot absorb a fixed 24h
++/// across a clock change, so keep these offsets wide through the shift.
++fn wide_offset_nanos(key: &ScalarValue, nanos: i64, round_up: bool) -> Option<i128> {
++    if nanos.unsigned_abs() <= i64::MAX as u64 - 1_000_000_000 {
++        return None;
++    }
++    let unit = match key {
++        ScalarValue::TimestampSecond(..) => 1_000_000_000,
++        ScalarValue::TimestampMillisecond(..) => 1_000_000,
++        ScalarValue::TimestampMicrosecond(..) => 1_000,
++        _ => return None,
++    };
++    let nanos = i128::from(nanos);
++    let ticks =
++        nanos.div_euclid(unit) + i128::from(round_up && nanos.rem_euclid(unit) != 0);
++    let rounded = ticks * unit;
++    i64::try_from(rounded).is_err().then_some(rounded)
++}
++
+ /// The target that the targets of `value` and of all later rows are at or after.
+ /// The outer `None` denotes an unsupported calculation, the inner an out-of-range target.
+ fn settled_offset_target(
+@@ -751,6 +771,7 @@ fn settled_offset_target(
+     add: bool,
+     descending: bool,
+     steps: BackwardSteps,
++    round_up: bool,
+ ) -> Option<Option<ScalarValue>> {
+     let (months, days, nanos) = interval_parts(delta)?;
+     // The guard is relative to the sort direction, independent of the bound.
+@@ -758,12 +779,13 @@ fn settled_offset_target(
+     let sign: i128 = if add { 1 } else { -1 };
+     let guard: i128 = if descending { 1 } else { -1 };
+     let days = sign * i128::from(days) + guard * i128::from(steps.max_hours / 24);
+-    let nanos = sign * i128::from(nanos)
+-        + guard * i128::from(steps.max_hours % 24) * 3_600_000_000_000;
+     let mut key = &mut value;
+     while let ScalarValue::Dictionary(_, inner) = key {
+         key = inner;
+     }
++    let nanos = wide_offset_nanos(key, nanos, round_up).unwrap_or(i128::from(nanos));
++    let nanos =
++        sign * nanos + guard * i128::from(steps.max_hours % 24) * 3_600_000_000_000;
+     if let ScalarValue::TimestampSecond(_, zone)
+     | ScalarValue::TimestampMillisecond(_, zone)
+     | ScalarValue::TimestampMicrosecond(_, zone)
+@@ -849,15 +871,45 @@ pub fn range_offset_target_is_below(
+ /// point beyond all non-null keys. The streaming completion check and the
+ /// frame search must agree on both the target and overflow behaviour.
+ pub fn range_offset_target(
++    value: ScalarValue,
++    delta: &ScalarValue,
++    add: bool,
++) -> Result<Option<ScalarValue>> {
++    range_bound_target(value, delta, add, false)
++}
++
++/// Compute a finite RANGE target. Round the signed
++/// offset up at a FOLLOWING start or a PRECEDING end, regardless of DESC.
++pub fn range_bound_target(
+     mut value: ScalarValue,
+     delta: &ScalarValue,
+     add: bool,
++    round_up: bool,
+ ) -> Result<Option<ScalarValue>> {
+     let mut key = &mut value;
+     while let ScalarValue::Dictionary(_, inner) = key {
+         key = inner;
+     }
+     if !key.is_null() {
++        if let ScalarValue::IntervalMonthDayNano(Some(v)) = delta
++            && let Some(nanos) = wide_offset_nanos(key, v.nanoseconds, round_up)
++        {
++            let sign = if add { 1 } else { -1 };
++            let target = shift_date_parts(
++                key,
++                sign * i128::from(v.months),
++                sign * i128::from(v.days),
++                sign * nanos,
++            )
++            .ok_or_else(|| {
++                internal_datafusion_err!("Unable to shift timestamp by wide RANGE offset")
++            })?;
++            let Some(target) = target else {
++                return Ok(None);
++            };
++            *key = target;
++            return Ok(Some(value));
++        }
+         // Offsets can have another integer type than the key: the planner keeps
+         // an offset that is too large for the key type in a wider type, and
+         // Substrait plans always use UInt64. Arrow only adds equal types.
+@@ -1069,7 +1121,12 @@ impl WindowFrameStateRange {
+                     Some(steps) if self.settling => {
+                         let descending = options.descending;
+                         match settled_offset_target(
+-                            original, delta, add, descending, steps,
++                            original,
++                            delta,
++                            add,
++                            descending,
++                            steps,
++                            SIDE != SEARCH_SIDE,
+                         ) {
+                             Some(target) => Ok(target),
+                             None => return Ok(search_start),
+@@ -1077,7 +1134,7 @@ impl WindowFrameStateRange {
+                     }
+                     steps => {
+                         can_move_back = steps.is_some();
+-                        range_offset_target(original, delta, add)
++                        range_bound_target(original, delta, add, SIDE != SEARCH_SIDE)
+                     }
+                 }?;
+             let Some(target) = target else {
+@@ -1460,6 +1517,23 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn mixed_range_rounding_keeps_the_local_day() -> Result<()> {
++        // Berlin spring forward. One local day from 2025-03-29 noon UTC
++        // is 23 elapsed hours, before adding the nanoseconds.
++        let from = 1_743_249_600_i64;
++        let key = |v| ScalarValue::TimestampSecond(Some(v), Some("Europe/Berlin".into()));
++        for (nanos, up, elapsed) in [
++            (i64::MAX, true, 9_223_372_037_i64),
++            (i64::MIN, false, -9_223_372_037_i64),
++        ] {
++            let offset = ScalarValue::new_interval_mdn(0, 1, nanos);
++            let target = range_bound_target(key(from), &offset, true, up)?;
++            assert_eq!(target, Some(key(from + 23 * 3600 + elapsed)));
++        }
++        Ok(())
++    }
++
+     #[test]
+     fn guard_wider_than_interval_still_prunes() {
+         // Both offsets are 23 hours on a UTC clock. The second has no
+@@ -1477,7 +1551,14 @@ mod tests {
+                 (false, true, 3),
+             ] {
+                 assert_eq!(
+-                    settled_offset_target(key.clone(), &delta, add, descending, steps),
++                    settled_offset_target(
++                        key.clone(),
++                        &delta,
++                        add,
++                        descending,
++                        steps,
++                        false
++                    ),
+                     Some(Some(ScalarValue::TimestampSecond(
+                         Some(expected * 3600),
+                         None
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 2fd868f..b720e5c 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1791,9 +1791,10 @@ fn round_time(
+                 TimeUnit::Nanosecond => ScalarValue::DurationNanosecond(Some(n)),
+             }));
+         }
+-        return plan_err!(
+-            "Cannot carry a rounded RANGE offset into calendar days in {zone}"
+-        );
++        // A mixed offset still needs its original civil months and days.
++        // Leave it exact. The physical RANGE calculation rounds the sub-day
++        // field in i128, with the insertion side available.
++        return Ok(None);
+     }
+     let carry = if rounded < 0 { -1 } else { 1 };
+     let days = days.checked_add(carry).ok_or_else(|| {
+@@ -2534,8 +2535,10 @@ mod test {
+             Following(time(1, 2_147_484_000_000_000))
+         );
+         // Carrying elapsed time into this existing day could change the result.
+-        let err = round_up(&melbourne, time(1, i64::MAX)).unwrap_err();
+-        assert!(err.to_string().contains("calendar days"));
++        assert_eq!(
++            round_up(&melbourne, time(1, i64::MAX))?.0,
++            Following(time(1, i64::MAX))
++        );
+         let err = round_up(&seconds, time(i32::MAX, i64::MAX)).unwrap_err();
+         assert!(err.to_string().contains("day limit"));
+ 
+diff --git a/datafusion/physical-expr/src/window/window_expr.rs b/datafusion/physical-expr/src/window/window_expr.rs
+index 334b25a..5c87207 100644
+--- a/datafusion/physical-expr/src/window/window_expr.rs
++++ b/datafusion/physical-expr/src/window/window_expr.rs
+@@ -25,7 +25,7 @@ use datafusion_common::{
+ };
+ use datafusion_expr::window_state::{
+     PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
+-    range_offset_target, range_offset_target_is_below,
++    range_bound_target, range_offset_target_is_below,
+ };
+ use datafusion_expr::{
+     Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound, WindowFrameUnits,
+@@ -800,7 +800,9 @@ fn is_end_bound_safe_for_range(
+             let recent = ScalarValue::try_from_array(most_recent_ob_col, 0)?;
+             let current = ScalarValue::try_from_array(orderby_col, idx)?;
+             let add = sort_options.descending == is_preceding;
+-            let Some(target) = range_offset_target(current.clone(), delta, add)? else {
++            let Some(target) =
++                range_bound_target(current.clone(), delta, add, is_preceding)?
++            else {
+                 // If the target is before every finite key, the frame ends after
+                 // the leading NULLs, which are before the current row. If it is
+                 // beyond them, only trailing NULLs prove that no more finite

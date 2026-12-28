@@ -1,0 +1,1102 @@
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -15,13 +15,16 @@
+ use arrow::{
+     array::ArrayRef,
+     compute::{SortOptions, concat, concat_batches},
+-    datatypes::{DataType, SchemaRef, TimeUnit},
++    datatypes::{DataType, IntervalMonthDayNano, SchemaRef, TimeUnit},
+     record_batch::RecordBatch,
+ };
+ use chrono::{DateTime, Days, MappedLocalTime, Months, NaiveDateTime, Offset, TimeZone};
+ use datafusion_common::{
+     DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
+-    utils::{compare_rows, get_row_at_idx, search_in_slice},
++    utils::{
++        compare_rows, extract_row_at_idx_to_buf, find_bisect_point, get_row_at_idx,
++        search_in_slice,
++    },
+ };
+ 
+ /// Holds the state of evaluating a window function
+@@ -51,11 +54,43 @@
+ }
+ 
+ impl WindowAggState {
+-    pub fn prune_state(&mut self, n_prune: usize) {
+-        self.window_frame_range = Range {
+-            start: self.window_frame_range.start - n_prune,
+-            end: self.window_frame_range.end - n_prune,
++    /// The range that the frames of all later rows start and end at or after.
++    ///
++    /// This is the frame of the last row, unless frames can move back. Then it is
++    /// the result of [`WindowFrameContext::settle`].
++    pub fn settled_range(&mut self) -> &mut Range<usize> {
++        match &mut self.window_frame_ctx {
++            Some(WindowFrameContext::Range {
++                state:
++                    WindowFrameStateRange {
++                        settled: Some(settled),
++                        ..
++                    },
++                ..
++            }) => settled,
++            _ => &mut self.window_frame_range,
++        }
++    }
++
++    /// The first buffered row that has no result yet or that the frame of a
++    /// later row can contain. All rows before it can be pruned.
++    pub fn first_row_needed(&self) -> usize {
++        let settled = match &self.window_frame_ctx {
++            Some(WindowFrameContext::Range { state, .. }) => state.settled.as_ref(),
++            _ => None,
+         };
++        settled
++            .unwrap_or(&self.window_frame_range)
++            .start
++            .min(self.last_calculated_index)
++    }
++
++    pub fn prune_state(&mut self, n_prune: usize) {
++        // An empty frame can lie before the first row that is still needed
++        let prune = |range: &Range<usize>| {
++            range.start.saturating_sub(n_prune)..range.end.saturating_sub(n_prune)
++        };
++        self.window_frame_range = prune(&self.window_frame_range);
+         self.last_calculated_index -= n_prune;
+         self.offset_pruned_rows += n_prune;
+ 
+@@ -66,6 +101,7 @@
+                 // Release the old ORDER BY arrays early. Replacement arrays would
+                 // also invalidate the cache by identity when it is next used.
+                 state.peer_comparator = None;
++                state.settled = state.settled.as_ref().map(prune);
+             }
+             Some(WindowFrameContext::Groups { state, .. }) => {
+                 let mut n_group_to_del = 0;
+@@ -205,7 +241,10 @@
+     pub fn reset(&mut self) {
+         match self {
+             WindowFrameContext::Rows(_) => {}
+-            WindowFrameContext::Range { state, .. } => state.peer_comparator = None,
++            WindowFrameContext::Range { state, .. } => {
++                state.peer_comparator = None;
++                state.settled = None;
++            }
+             WindowFrameContext::Groups { state, .. } => {
+                 state.group_end_indices.clear();
+                 state.current_group_idx = 0;
+@@ -250,6 +289,39 @@
+         // that is `1 MONTH PRECEDING` 1 March is after `30 DAY PRECEDING` it.
+         // Such a frame is empty, and callers subtract its start from its end.
+         Ok(range.start.min(range.end)..range.end)
++    }
++
++    /// If the frame of a row can start or end before the frame of an earlier row
++    /// (see [`WindowFrame::can_move_back`]), returns a range that the frames of
++    /// row `idx` and of all later rows start and end at or after. Call this only
++    /// for increasing `idx`.
++    pub fn settle(
++        &mut self,
++        range_columns: &[ArrayRef],
++        length: usize,
++        idx: usize,
++    ) -> Result<Option<Range<usize>>> {
++        let WindowFrameContext::Range {
++            window_frame,
++            state,
++        } = self
++        else {
++            return Ok(None);
++        };
++        let [column] = range_columns else {
++            return Ok(None);
++        };
++        if !window_frame.can_move_back(column.data_type()) {
++            return Ok(None);
++        }
++        let last = state.settled.take().unwrap_or(0..0);
++        state.settling = true;
++        let range =
++            state.calculate_range(window_frame, &last, range_columns, length, idx);
++        state.settling = false;
++        let range = range?;
++        let range = range.start.min(range.end)..range.end;
++        Ok(state.settled.insert(range).clone().into())
+     }
+ 
+     /// This function calculates beginning/ending indices for the frame of the current row.
+@@ -358,6 +430,11 @@
+ pub struct WindowFrameStateRange {
+     sort_options: Vec<SortOptions>,
+     peer_comparator: Option<RangePeerComparator>,
++    /// See [`WindowFrameContext::settle`]
++    settled: Option<Range<usize>>,
++    /// Whether the search is for the settled range instead of a frame. The last
++    /// range is then the last settled range.
++    settling: bool,
+ }
+ 
+ /// Reuse comparators to avoid per-row setup work, including logical-null masks
+@@ -382,7 +459,10 @@
+ impl Clone for WindowFrameStateRange {
+     fn clone(&self) -> Self {
+         // A clone builds its own comparator when it first sees nested keys.
+-        Self::new(self.sort_options.clone())
++        Self {
++            settled: self.settled.clone(),
++            ..Self::new(self.sort_options.clone())
++        }
+     }
+ }
+ 
+@@ -607,10 +687,115 @@
+         DataType::UInt16 => ScalarValue::from(u16::try_from(value).ok()?),
+         DataType::UInt32 => ScalarValue::from(u32::try_from(value).ok()?),
+         DataType::UInt64 => ScalarValue::from(u64::try_from(value).ok()?),
++        _ => return None,
++    })
++}
++
++/// How the targets of a RANGE offset move back while the ORDER BY values advance
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct BackwardSteps {
++    /// No target is this far or farther before the target of an earlier row,
++    /// if that is calculated without a time zone
++    max_hours: i32,
++    /// How often targets can move back before all of them are past the point
++    /// where they first did
++    pub max_steps: usize,
++}
++
++/// Returns whether and how the targets of a RANGE offset can move back.
++///
++/// The day that is `1 MONTH` before March 28, 29, 30 and 31 is February 28, and
++/// it starts again with each of them. Where clocks change, times on the local
++/// clock also move back when an hour is repeated, and so do targets when the
++/// hour that they are in is skipped.
++pub fn range_offset_steps_back(
++    delta: &ScalarValue,
++    key_type: &DataType,
++) -> Option<BackwardSteps> {
++    let (months, days, _) = interval_parts(delta)?;
++    let zone = match key_type {
++        DataType::Dictionary(_, value_type) => {
++            return range_offset_steps_back(delta, value_type);
++        }
++        DataType::Date64 => None,
++        DataType::Timestamp(_, zone) => zone.as_deref(),
+         _ => return None,
++    };
++    let (max_hours, max_steps) = match zone {
++        None | Some("UTC" | "+00:00") if months != 0 => (24, 3),
++        None | Some("UTC" | "+00:00") => return None,
++        // The largest numbers over all time zones, their clock changes and the
++        // ends of all months are 96 hours and 7 steps for months, and 25 hours
++        // (clocks on Samoa moved from UTC-11 to UTC+14) and 2 steps for days.
++        Some(_) if months != 0 => (7 * 24, 8),
++        Some(zone) if days != 0 && !zone.starts_with(['+', '-']) => (26, 3),
++        Some(_) => return None,
++    };
++    Some(BackwardSteps {
++        max_hours,
++        max_steps,
+     })
+ }
+ 
++/// The target that the targets of `value` and of all later rows are at or after.
++/// Returns `None` if the interval type cannot represent the offset to it.
++fn settled_offset_target(
++    mut value: ScalarValue,
++    delta: &ScalarValue,
++    add: bool,
++    descending: bool,
++    steps: BackwardSteps,
++) -> Option<Result<Option<ScalarValue>>> {
++    let (months, days, nanos) = interval_parts(delta)?;
++    let sign = if add == descending { 1 } else { -1 };
++    // Dates ignore a part of a day
++    let days = days.checked_add(sign * (steps.max_hours / 24))?;
++    let hours = i64::from(sign * (steps.max_hours % 24));
++    let nanos = nanos.checked_add(hours * 3_600_000_000_000)?;
++    let delta = ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
++        months, days, nanos,
++    )));
++    let mut key = &mut value;
++    while let ScalarValue::Dictionary(_, inner) = key {
++        key = inner;
++    }
++    if let ScalarValue::TimestampSecond(_, zone)
++    | ScalarValue::TimestampMillisecond(_, zone)
++    | ScalarValue::TimestampMicrosecond(_, zone)
++    | ScalarValue::TimestampNanosecond(_, zone) = key
++    {
++        *zone = None;
++    }
++    Some(range_offset_target(value, &delta, add))
++}
++
++/// Like [`search_in_slice`], for a result that can also be before `hint`
++fn search_around<F>(
++    range_columns: &[ArrayRef],
++    target: &[ScalarValue],
++    compare_fn: F,
++    hint: usize,
++    length: usize,
++) -> Result<usize>
++where
++    F: Fn(&[ScalarValue], &[ScalarValue]) -> Result<bool>,
++{
++    let mut low = search_in_slice(range_columns, target, &compare_fn, hint, length)?;
++    if low > hint {
++        return Ok(low);
++    }
++    // No row from `hint` on is before the target. Rows before it can be the same.
++    let mut row = Vec::new();
++    while low > 0 {
++        extract_row_at_idx_to_buf(range_columns, low - 1, &mut row)?;
++        if compare_fn(&row, target)? {
++            break;
++        }
++        low -= 1;
++    }
++    Ok(low)
++}
++
+ /// Return the target of a finite RANGE offset, or None for an insertion
+ /// point beyond all non-null keys. The streaming completion check and the
+ /// frame search must agree on both the target and overflow behaviour.
+@@ -665,6 +850,8 @@
+         Self {
+             sort_options,
+             peer_comparator: None,
++            settled: None,
++            settling: false,
+         }
+     }
+ 
+@@ -705,10 +892,10 @@
+     }
+ 
+     /// This function calculates beginning/ending indices for the frame of the current row.
+-    // Argument `last_range` stores the resulting indices from the previous search. Since the indices only
+-    // advance forward, we start from `last_range` subsequently. Thus, the overall
+-    // time complexity of linear search amortizes to O(n) where n denotes the total
+-    // row count.
++    // Argument `last_range` stores the resulting indices from the previous search. Since the indices
++    // advance forward, except for a few steps back per year with some calendar offsets, we start from
++    // `last_range` subsequently. Thus, the overall time complexity of linear search amortizes to O(n)
++    // where n denotes the total row count.
+     fn calculate_range(
+         &mut self,
+         window_frame: &Arc<WindowFrame>,
+@@ -818,6 +1005,7 @@
+         } else {
+             last_range.end
+         };
++        let mut can_move_back = false;
+         if let Some(delta) = delta {
+             let options = self.sort_options.first().ok_or_else(|| {
+                 internal_datafusion_err!(
+@@ -832,21 +1020,40 @@
+                 );
+             };
+             let original = std::mem::replace(value, ScalarValue::Null);
++            let add = SEARCH_SIDE == options.descending;
+             let target =
+-                range_offset_target(original, delta, SEARCH_SIDE == options.descending)?;
++                match range_offset_steps_back(delta, range_columns[0].data_type()) {
++                    Some(steps) if self.settling => {
++                        let descending = options.descending;
++                        match settled_offset_target(
++                            original, delta, add, descending, steps,
++                        ) {
++                            Some(target) => target,
++                            None => return Ok(search_start),
++                        }
++                    }
++                    steps => {
++                        can_move_back = steps.is_some();
++                        range_offset_target(original, delta, add)
++                    }
++                }?;
+             let Some(target) = target else {
+                 // Both insertion sides agree strictly past the type limit.
+                 // For example an upper bound below zero excludes zero itself.
+                 // Keep leading and trailing NULLs outside the finite domain.
+                 if SEARCH_SIDE != options.nulls_first {
+-                    return Ok(if SEARCH_SIDE { search_start } else { length });
++                    return Ok(match (SEARCH_SIDE, can_move_back) {
++                        (true, true) => 0,
++                        (true, false) => search_start,
++                        (false, _) => length,
++                    });
+                 }
+-                return search_in_slice(
++                return self.search_bound(
+                     range_columns,
+                     &[],
+                     |row, _| Ok(row[0].is_null() == SEARCH_SIDE),
+-                    search_start,
+-                    length,
++                    search_start..length,
++                    can_move_back,
+                 );
+             };
+             *value = target;
+@@ -855,7 +1062,37 @@
+             let cmp = compare_rows(current, target, &self.sort_options)?;
+             Ok(if SIDE { cmp.is_lt() } else { cmp.is_le() })
+         };
+-        search_in_slice(range_columns, &end_range, compare_fn, search_start, length)
++        self.search_bound(
++            range_columns,
++            &end_range,
++            compare_fn,
++            search_start..length,
++            can_move_back,
++        )
++    }
++
++    /// Finds the first row of `range` for which `compare_fn` is false, or an
++    /// earlier one if the bound can move back
++    fn search_bound<F>(
++        &self,
++        range_columns: &[ArrayRef],
++        target: &[ScalarValue],
++        compare_fn: F,
++        range: Range<usize>,
++        can_move_back: bool,
++    ) -> Result<usize>
++    where
++        F: Fn(&[ScalarValue], &[ScalarValue]) -> Result<bool>,
++    {
++        let Range { start, end } = range;
++        if self.settling {
++            // Unlike frames, the settled range is not updated for every row
++            find_bisect_point(range_columns, target, compare_fn, start, end)
++        } else if can_move_back {
++            search_around(range_columns, target, compare_fn, start, end)
++        } else {
++            search_in_slice(range_columns, target, compare_fn, start, end)
++        }
+     }
+ }
+ 
+@@ -1332,11 +1569,179 @@
+                 }
+             }
+             assert!((1..200).contains(&differs), "{zone} {differs}");
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn calendar_offsets_move_frames_back() -> Result<()> {
++        use arrow::array::{Array, DictionaryArray, Int16Array, TimestampSecondArray};
++        use arrow::datatypes::Int16Type;
++
++        let second = |time: &str| {
++            let time = NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M").unwrap();
++            time.and_utc().timestamp()
++        };
++        let offset = |months, days| {
++            let delta = IntervalMonthDayNano::new(months, days, 0);
++            ScalarValue::IntervalMonthDayNano(Some(delta))
++        };
++        // Every 5 hours around the months that end on different days, and around
++        // the days when clocks in Berlin change, all in UTC
++        let mut keys = vec![];
++        for (from, to) in [
++            ("2025-01-27 00:00", "2025-03-02 12:00"),
++            ("2025-03-27 00:00", "2025-04-02 12:00"),
++            ("2025-04-28 00:00", "2025-05-02 12:00"),
++            ("2025-10-24 00:00", "2025-10-28 12:00"),
++        ] {
++            keys.extend((second(from)..second(to)).step_by(5 * 3600).map(Some));
++        }
++        let unbounded = ScalarValue::IntervalMonthDayNano(None);
++        let mut n_back = 0;
++        for (zone, delta) in [
++            (None, offset(1, 0)),
++            (None, offset(2, 1)),
++            (Some("Europe/Berlin"), offset(1, 0)),
++            (Some("Europe/Berlin"), offset(0, 1)),
++        ] {
++            for descending in [false, true] {
++                let mut keys = keys.clone();
++                if descending {
++                    keys.reverse();
++                }
++                keys.push(None);
++                let n = keys.len();
++                let keys = TimestampSecondArray::from(keys)
++                    .with_timezone_opt(zone.map(Arc::<str>::from));
++                let dictionary = DictionaryArray::<Int16Type>::try_new(
++                    Int16Array::from_iter_values(0..n as i16),
++                    Arc::new(keys.clone()),
++                )?;
++                let options = SortOptions {
++                    descending,
++                    nulls_first: false,
++                };
++                let preceding = WindowFrameBound::Preceding;
++                let following = WindowFrameBound::Following;
++                for (column, start, end) in [
++                    (
++                        Arc::new(keys) as ArrayRef,
++                        preceding(delta.clone()),
++                        following(delta.clone()),
++                    ),
++                    (
++                        Arc::new(dictionary),
++                        preceding(unbounded.clone()),
++                        preceding(delta.clone()),
++                    ),
++                ] {
++                    let columns = [column];
++                    let frame = WindowFrame::new_bounds(
++                        WindowFrameUnits::Range,
++                        start.clone(),
++                        end.clone(),
++                    );
++                    assert!(frame.can_move_back(columns[0].data_type()));
++                    // The first and last row whose key is in the frame, found
++                    // without assuming anything about the rows before
++                    let expected = |idx| -> Result<Range<usize>> {
++                        let target = |bound: &WindowFrameBound| {
++                            let key = ScalarValue::try_from_array(&columns[0], idx)?;
++                            match bound {
++                                WindowFrameBound::Preceding(delta) => {
++                                    range_offset_target(key, delta, descending)
++                                }
++                                WindowFrameBound::Following(delta) => {
++                                    range_offset_target(key, delta, !descending)
++                                }
++                                WindowFrameBound::CurrentRow => Ok(Some(key)),
++                            }
++                        };
++                        let position = |target: ScalarValue, or_equal| {
++                            let mut n_before = 0;
++                            for row in 0..n {
++                                let key = ScalarValue::try_from_array(&columns[0], row)?;
++                                let cmp = compare_rows(
++                                    &[key],
++                                    std::slice::from_ref(&target),
++                                    &[options],
++                                )?;
++                                n_before +=
++                                    usize::from(cmp.is_lt() || or_equal && cmp.is_eq());
++                            }
++                            Ok::<_, DataFusionError>(n_before)
++                        };
++                        let first = if start.is_unbounded() {
++                            0
++                        } else {
++                            position(target(&start)?.unwrap(), false)?
++                        };
++                        Ok(first..position(target(&end)?.unwrap(), true)?)
++                    };
++                    let mut ctx = WindowFrameContext::new(frame.into(), vec![options]);
++                    let (mut last, mut settled) = (0..0, vec![]);
++                    for idx in 0..n {
++                        let range = ctx.calculate_range(&columns, &last, n, idx)?;
++                        assert_eq!(range, expected(idx)?, "{zone:?} {delta:?} {idx}");
++                        n_back += usize::from(range.start < last.start);
++                        n_back += usize::from(range.end < last.end);
++                        settled.push(ctx.settle(&columns, n, idx)?.unwrap());
++                        for settled in &settled {
++                            assert!(settled.start <= range.start);
++                            assert!(settled.end <= range.end);
++                        }
++                        // At most 7 days of 5 rows, and 4 more at a month end, are
++                        // not settled
++                        assert!(settled[idx].start + 55 >= range.start);
++                        assert!(settled[idx].end + 55 >= range.end);
++                        last = range;
++                    }
++                }
++            }
+         }
++        assert_eq!(n_back, 48);
+         Ok(())
+     }
+ 
+     #[test]
++    fn only_calendar_offsets_move_frames_back() {
++        let months = ScalarValue::IntervalYearMonth(Some(1));
++        let days = ScalarValue::new_interval_dt(1, 0);
++        let hours = ScalarValue::new_interval_mdn(0, 0, 3_600_000_000_000);
++        let timestamp = |zone: Option<&str>| {
++            DataType::Timestamp(TimeUnit::Millisecond, zone.map(Arc::from))
++        };
++        let steps = |delta, key_type: &DataType| {
++            range_offset_steps_back(delta, key_type)
++                .map(|steps| (steps.max_hours, steps.max_steps))
++        };
++        for (key_type, for_months, for_days) in [
++            (timestamp(None), Some((24, 3)), None),
++            (timestamp(Some("UTC")), Some((24, 3)), None),
++            (timestamp(Some("+02:00")), Some((168, 8)), None),
++            (
++                timestamp(Some("Europe/Berlin")),
++                Some((168, 8)),
++                Some((26, 3)),
++            ),
++            (DataType::Date64, Some((24, 3)), None),
++            (DataType::Date32, None, None),
++            (DataType::Int64, None, None),
++        ] {
++            let dictionary = DataType::Dictionary(
++                Box::new(DataType::Int8),
++                Box::new(key_type.clone()),
++            );
++            for key_type in [&key_type, &dictionary] {
++                assert_eq!(steps(&months, key_type), for_months, "{key_type}");
++                assert_eq!(steps(&days, key_type), for_days, "{key_type}");
++                assert_eq!(steps(&hours, key_type), None, "{key_type}");
++            }
++        }
++    }
++
++    #[test]
+     fn range_offsets_reach_past_the_calendar() -> Result<()> {
+         use ScalarValue::*;
+         use arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+--- a/datafusion/physical-expr/src/window/window_expr.rs
++++ b/datafusion/physical-expr/src/window/window_expr.rs
+@@ -21,7 +21,7 @@
+ use datafusion_common::hash_utils::RandomState;
+ use datafusion_common::{
+     Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err, exec_err,
+-    internal_err,
++    internal_datafusion_err, internal_err,
+ };
+ use datafusion_expr::window_state::{
+     PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
+@@ -290,6 +290,10 @@
+             let mut last_range = start..start;
+             let n_frames = if is_constant { 1 } else { partition.len() };
+             for frame in frames.by_ref().take(n_frames) {
++                if has_moved_back(self.get_window_frame(), &last_range, &frame) {
++                    last_range =
++                        move_back(self, &mut accumulator, &last_range, &frame, 0)?;
++                }
+                 results.push(self.get_aggregate_result_inside_range(
+                     &last_range,
+                     &frame,
+@@ -445,6 +449,9 @@
+         // their last/most-recent rows lazily once, since comparator setup can
+         // scan entire dictionary arrays to compute logical nulls.
+         let mut row_ahead = None;
++        let first_idx = idx;
++        let n_pruned = RewindingAccumulator::from_mut(accumulator)
++            .map_or(0, |accumulator| accumulator.n_seen - last_range.end);
+         while idx < length {
+             // Start search from the last_range. This squeezes searched range.
+             let cur_range =
+@@ -464,6 +471,10 @@
+             {
+                 break;
+             }
++            if has_moved_back(self.get_window_frame(), last_range, &cur_range) {
++                *last_range =
++                    move_back(self, accumulator, last_range, &cur_range, n_pruned)?;
++            }
+             let value = self.get_aggregate_result_inside_range(
+                 last_range,
+                 &cur_range,
+@@ -476,6 +487,34 @@
+             row_wise_results.push(value);
+             idx += 1;
+         }
++        if let Some(accumulator) = RewindingAccumulator::from_mut(accumulator) {
++            accumulator.n_seen = n_pruned + last_range.end;
++        }
++        // More rows can follow, and rows that their frames do not need are pruned
++        if not_end
++            && idx > first_idx
++            && let Some(settled) = window_frame_ctx.settle(&order_bys, length, idx - 1)?
++            && let Some(steps) =
++                self.get_window_frame().steps_back(order_bys[0].data_type())
++            && self.get_window_frame().is_ever_expanding()
++            && settled.end > 0
++        {
++            // Rows cannot be added again after that, so keep accumulators that
++            // have not seen the rows after the settled range
++            let rewinding = rewinding_accumulator(self, accumulator, last_range.end)?;
++            while rewinding.spares.len() < steps.max_steps {
++                let spare = self.get_evaluation_accumulator(true)?;
++                rewinding.spares.push((0, spare));
++            }
++            for (n_seen, spare) in &mut rewinding.spares {
++                let unseen = n_seen.saturating_sub(n_pruned)..settled.end;
++                if !unseen.is_empty() {
++                    let values = slice_and_filter(&values, unseen, filter_mask)?;
++                    spare.update_batch(&values)?;
++                    *n_seen = n_pruned + settled.end;
++                }
++            }
++        }
+ 
+         if row_wise_results.is_empty() {
+             let field = self.field()?;
+@@ -485,8 +524,140 @@
+             ScalarValue::iter_to_array(row_wise_results)
+         }
+     }
++}
++
++/// Whether the accumulator for `last_range` has seen rows that are not in
++/// `cur_range`, but only in later frames. Growing frames all start at the first
++/// row, even if `last_range` does not say so.
++fn has_moved_back(
++    window_frame: &WindowFrame,
++    last_range: &Range<usize>,
++    cur_range: &Range<usize>,
++) -> bool {
++    cur_range.end < last_range.end
++        || (cur_range.start < last_range.start && !window_frame.is_ever_expanding())
+ }
+ 
++/// Replaces the accumulator for `last_range` by one that can continue with
++/// `cur_range`, see [`has_moved_back`]. Returns the range of the rows that this
++/// one has seen. `n_pruned` rows of the partition are no longer available.
++fn move_back<E: AggregateWindowExpr + ?Sized>(
++    expr: &E,
++    accumulator: &mut Box<dyn Accumulator>,
++    last_range: &Range<usize>,
++    cur_range: &Range<usize>,
++    n_pruned: usize,
++) -> Result<Range<usize>> {
++    if !expr.get_window_frame().is_ever_expanding() {
++        // An accumulator can only add rows at the end, so start again
++        *accumulator = expr.get_evaluation_accumulator(true)?;
++        return Ok(cur_range.start..cur_range.start);
++    }
++    let rewinding = rewinding_accumulator(expr, accumulator, last_range.end)?;
++    let last_seen = n_pruned + last_range.end;
++    let max_seen = n_pruned + cur_range.end;
++    let spare = rewinding
++        .spares
++        .iter_mut()
++        .filter(|(n_seen, _)| *n_seen <= max_seen)
++        .max_by_key(|(n_seen, _)| *n_seen);
++    let n_seen = if let Some((n_seen, spare)) = spare {
++        std::mem::swap(&mut rewinding.current, spare);
++        std::mem::replace(n_seen, last_seen)
++    } else if n_pruned == 0 {
++        let new = expr.get_evaluation_accumulator(true)?;
++        let last = std::mem::replace(&mut rewinding.current, new);
++        rewinding.spares.push((last_seen, last));
++        cur_range.start
++    } else {
++        return internal_err!(
++            "A window frame moved back more often than expected: {:?}",
++            expr.get_window_frame()
++        );
++    };
++    Ok(cur_range.start..n_seen - n_pruned)
++}
++
++/// Makes `accumulator`, which has seen `n_seen` rows, a [`RewindingAccumulator`]
++/// if it is not one yet.
++fn rewinding_accumulator<'a, E: AggregateWindowExpr + ?Sized>(
++    expr: &E,
++    accumulator: &'a mut Box<dyn Accumulator>,
++    n_seen: usize,
++) -> Result<&'a mut RewindingAccumulator> {
++    if RewindingAccumulator::from_mut(accumulator).is_none() {
++        let new = expr.get_evaluation_accumulator(true)?;
++        let current = std::mem::replace(accumulator, new);
++        *accumulator = Box::new(RewindingAccumulator {
++            current,
++            n_seen,
++            spares: vec![],
++        });
++    }
++    RewindingAccumulator::from_mut(accumulator)
++        .ok_or_else(|| internal_datafusion_err!("Expected a RewindingAccumulator"))
++}
++
++/// The accumulator of a frame that starts at the first row of the partition, and
++/// whose end can move back (see [`WindowFrame::can_move_back`]).
++///
++/// Accumulators for such frames cannot remove rows, and rows are pruned when no
++/// frame can end before them. So this keeps accumulators that are behind.
++#[derive(Debug)]
++struct RewindingAccumulator {
++    current: Box<dyn Accumulator>,
++    /// How many rows of the partition, including pruned and filtered ones,
++    /// `current` had seen when the last evaluation ended
++    n_seen: usize,
++    /// Accumulators for the first rows of the partition, and how many
++    spares: Vec<(usize, Box<dyn Accumulator>)>,
++}
++
++impl RewindingAccumulator {
++    fn from_mut(accumulator: &mut Box<dyn Accumulator>) -> Option<&mut Self> {
++        (accumulator.as_mut() as &mut dyn Any).downcast_mut()
++    }
++}
++
++impl Accumulator for RewindingAccumulator {
++    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        self.current.update_batch(values)
++    }
++
++    fn evaluate(&mut self) -> Result<ScalarValue> {
++        self.current.evaluate()
++    }
++
++    fn size(&self) -> usize {
++        let spares = self.spares.iter().map(|(_, spare)| spare.size());
++        size_of::<Self>() + self.current.size() + spares.sum::<usize>()
++    }
++
++    fn state(&mut self) -> Result<Vec<ScalarValue>> {
++        self.current.state()
++    }
++
++    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
++        self.current.merge_batch(states)
++    }
++}
++
++/// The rows `range` of `arrays` that `mask` selects
++fn slice_and_filter(
++    arrays: &[ArrayRef],
++    range: Range<usize>,
++    mask: Option<&BooleanArray>,
++) -> Result<Vec<ArrayRef>> {
++    let slices = arrays
++        .iter()
++        .map(|array| array.slice(range.start, range.len()))
++        .collect::<Vec<_>>();
++    match mask {
++        Some(mask) => filter_arrays(&slices, &mask.slice(range.start, range.len())),
++        None => Ok(slices),
++    }
++}
++
+ /// Filters a single array with the provided boolean mask.
+ pub(crate) fn filter_array(array: &ArrayRef, mask: &BooleanArray) -> Result<ArrayRef> {
+     arrow_filter(array.as_ref(), mask)
+--- a/datafusion/expr/src/window_frame.rs
++++ b/datafusion/expr/src/window_frame.rs
+@@ -10,10 +10,12 @@
+ //! - An ending frame boundary,
+ //! - An EXCLUDE clause.
+ 
++use crate::window_state::{BackwardSteps, range_offset_steps_back};
+ use crate::{expr::Sort, lit};
+ use std::fmt::{self, Formatter};
+ use std::hash::Hash;
+ 
++use arrow::datatypes::DataType;
+ use datafusion_common::{Result, ScalarValue, plan_err};
+ #[cfg(feature = "sql")]
+ use sqlparser::ast::{self, ValueWithSpan};
+@@ -288,6 +290,31 @@
+                 || self.end_bound == WindowFrameBound::CurrentRow)
+     }
+ 
++    /// Whether the frame of a row can start or end before the frame of an earlier
++    /// row, given the type of the ORDER BY key.
++    ///
++    /// Only RANGE frames with an offset in months, or in days of a time zone with
++    /// clock changes, do this. See [`range_offset_steps_back`].
++    pub fn can_move_back(&self, key_type: &DataType) -> bool {
++        self.steps_back(key_type).is_some()
++    }
++
++    /// How the end of the frame can move back, or else how its start can
++    pub fn steps_back(&self, key_type: &DataType) -> Option<BackwardSteps> {
++        if self.units != WindowFrameUnits::Range {
++            return None;
++        }
++        [&self.end_bound, &self.start_bound]
++            .into_iter()
++            .find_map(|bound| match bound {
++                WindowFrameBound::Preceding(delta)
++                | WindowFrameBound::Following(delta) => {
++                    range_offset_steps_back(delta, key_type)
++                }
++                WindowFrameBound::CurrentRow => None,
++            })
++    }
++
+     /// Is the window frame ever-expanding (it always grows in the superset sense).
+     /// Useful when understanding if set-monotonicity properties of functions can
+     /// be exploited.
+--- a/datafusion/physical-expr/src/window/aggregate.rs
++++ b/datafusion/physical-expr/src/window/aggregate.rs
+@@ -224,8 +224,8 @@
+                 .ok_or_else(|| exec_datafusion_err!("Cannot find state"))?;
+             let state = &mut window_state.state;
+             if self.window_frame.start_bound.is_unbounded() {
+-                state.window_frame_range.start =
+-                    state.window_frame_range.end.saturating_sub(1);
++                let settled = state.settled_range();
++                settled.start = settled.end.saturating_sub(1);
+             }
+         }
+         Ok(())
+--- a/datafusion/physical-expr/src/window/standard.rs
++++ b/datafusion/physical-expr/src/window/standard.rs
+@@ -274,8 +274,30 @@
+             };
+ 
+             state.update(&out_col, partition_batch_state)?;
+-            if self.window_frame.start_bound.is_unbounded() {
+-                evaluator.memoize(state)?;
++            let is_growing = self.window_frame.start_bound.is_unbounded();
++            let can_move_back = uses_window_frame
++                && order_bys_ref
++                    .first()
++                    .is_some_and(|key| self.window_frame.can_move_back(key.data_type()));
++            if !can_move_back {
++                if is_growing {
++                    evaluator.memoize(state)?;
++                }
++            } else if !out_col.is_empty()
++                && let Some(ctx) = &mut state.window_frame_ctx
++                && let Some(settled) =
++                    ctx.settle(order_bys_ref, num_rows, state.last_calculated_index - 1)?
++                && is_growing
++                && evaluator.evaluates_frames_independently()
++            {
++                // The next frame can end before the last one, but not before the
++                // settled range. So only the result of that can be final.
++                let mut settled_state = WindowAggState::new(out_type)?;
++                settled_state.out_col =
++                    evaluator.evaluate_ranges(&values, std::slice::from_ref(&settled))?;
++                settled_state.window_frame_range = settled;
++                evaluator.memoize(&mut settled_state)?;
++                *state.settled_range() = settled_state.window_frame_range;
+             }
+         }
+         Ok(())
+--- a/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
++++ b/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
+@@ -1562,10 +1562,9 @@
+             .drop_ended_partitions(&self.partition_buffers, &self.window_agg_states);
+ 
+         // Calculate how many rows to prune from each partition's batch. For a
+-        // single window expression, rows before min(window_frame_range.start,
+-        // last_calculated_index) are prunable: their results are already
+-        // calculated, and frame boundaries never move backwards, so no future
+-        // frame can include them. All window expressions share the partition
++        // single window expression, rows before `first_row_needed` are prunable:
++        // their results are already calculated, and no future frame can include
++        // them. All window expressions share the partition
+         // batch, so a row can only be pruned once every expression is done with
+         // it: the count to prune is the minimum across expressions. A partition
+         // missing from the map has nothing to prune.
+@@ -1573,8 +1572,7 @@
+         if let Some((first, rest)) = self.window_agg_states.split_first() {
+             // First window expression seeds the prune-count map
+             for (partition_row, WindowState { state, .. }) in first.iter() {
+-                let n_prune =
+-                    min(state.window_frame_range.start, state.last_calculated_index);
++                let n_prune = state.first_row_needed();
+                 if n_prune > 0 {
+                     n_prune_each_partition.insert(partition_row.clone(), n_prune);
+                 }
+@@ -1588,9 +1586,7 @@
+                     else {
+                         return false;
+                     };
+-                    let n_prune =
+-                        min(state.window_frame_range.start, state.last_calculated_index);
+-                    *current = min(*current, n_prune);
++                    *current = min(*current, state.first_row_needed());
+                     *current > 0
+                 });
+             }
+--- a/datafusion/physical-plan/src/windows/mod.rs
++++ b/datafusion/physical-plan/src/windows/mod.rs
+@@ -412,6 +412,12 @@
+ 
+         let window_col_idx = i + input_schema_len;
+         let frame = expr.get_window_frame();
++        // No order follows from frames that sometimes start or end earlier than
++        // the frame before
++        let can_move_back = match expr.order_by() {
++            [key, ..] => frame.can_move_back(&key.expr.data_type(&input.schema())?),
++            [] => false,
++        };
+         let aggregate = aggregate_and_filter(expr.as_ref());
+         if frame.is_ever_expanding()
+             && frame.end_bound.is_unbounded()
+@@ -422,6 +428,8 @@
+                 Arc::new(Column::new(expr.name(), window_col_idx)),
+                 &partition_ordering,
+             )?;
++        } else if can_move_back && aggregate.is_some() {
++            continue;
+         } else if let Some((aggregate, has_filter)) = aggregate
+             && let Some(growing) = aggregate.get_result_ordering(window_col_idx)
+         {
+--- a/datafusion/functions-window/src/nth_value.rs
++++ b/datafusion/functions-window/src/nth_value.rs
+@@ -427,10 +427,9 @@
+                 let n_range =
+                     state.window_frame_range.end - state.window_frame_range.start;
+                 match self.n.cmp(&0) {
+-                    Ordering::Greater => (
+-                        n_range >= (self.n as usize) && size > (self.n as usize),
+-                        false,
+-                    ),
++                    Ordering::Greater => {
++                        (n_range >= (self.n as usize) && size > 0, false)
++                    }
+                     Ordering::Less => {
+                         let reverse_index = (-self.n) as usize;
+                         buffer_size = reverse_index;
+--- /dev/null
++++ b/datafusion/sqllogictest/test_files/window_calendar_frames.slt
+@@ -0,0 +1,142 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++# RANGE frames with offsets in months, and in days of a time zone with clock
++# changes. The day that is 1 month before 28, 29, 30 and 31 March 2025 is
++# 28 February, so such a frame moves back at midnight before the last three.
++
++# Small batches, so that the bounded window operator prunes its rows often
++statement ok
++set datafusion.execution.batch_size = 50;
++
++statement ok
++set datafusion.execution.target_partitions = 1;
++
++statement ok
++CREATE TABLE hours AS
++SELECT i, ts, (i * 37) % 101 AS v FROM (
++  SELECT CAST(row_number() OVER (ORDER BY value) AS BIGINT) - 1 AS i, arrow_cast(value, 'Timestamp(Second, None)') AS ts
++  FROM generate_series(TIMESTAMP '2025-01-25T00:00:00', TIMESTAMP '2025-06-11T09:00:00', INTERVAL '3 hours')
++);
++
++# The first hours of 28 to 31 March and 1 April, with frames counted by hand:
++# on 29 March at 00:00, the frame starts on 28 February at 00:00 again.
++query PI
++SELECT ts, c FROM (
++  SELECT ts, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) AS c FROM hours
++) WHERE ts BETWEEN '2025-03-28T21:00:00' AND '2025-03-29T03:00:00' OR ts BETWEEN '2025-03-31T21:00:00' AND '2025-04-01T03:00:00'
++ORDER BY ts
++----
++2025-03-28T21:00:00 225
++2025-03-29T00:00:00 233
++2025-03-29T03:00:00 233
++2025-03-31T21:00:00 249
++2025-04-01T00:00:00 249
++2025-04-01T03:00:00 249
++
++# Every kind of frame has the rows that a join with the same bounds finds. The
++# result is the number of rows that have another count, sum, first or last value.
++query I
++WITH w AS (
++  SELECT i, count(*) OVER f AS c, sum(v) OVER f AS s, first_value(i) OVER f AS a, last_value(i) OVER f AS z, min(v) OVER f AS n, max(v) OVER f AS m
++  FROM hours WINDOW f AS (ORDER BY ts RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW)
++), j AS (
++  SELECT a.i, count(b.i) AS c, sum(b.v) AS s, min(b.i) AS a, max(b.i) AS z, min(b.v) AS n, max(b.v) AS m
++  FROM hours a LEFT JOIN hours b ON b.ts >= a.ts - INTERVAL '1 month' AND b.ts <= a.ts GROUP BY a.i
++)
++SELECT count(*) FROM w JOIN j USING (i) WHERE (w.c, w.s, w.a, w.z, w.n, w.m) IS DISTINCT FROM (j.c, j.s, j.a, j.z, j.n, j.m)
++----
++0
++
++query I
++WITH w AS (
++  SELECT i, count(*) OVER f AS c, sum(v) OVER f AS s, first_value(i) OVER f AS a, last_value(i) OVER f AS z, min(v) OVER f AS n, max(v) OVER f AS m
++  FROM hours WINDOW f AS (ORDER BY ts DESC RANGE BETWEEN INTERVAL '1 month 1 day' PRECEDING AND INTERVAL '2 months' FOLLOWING)
++), j AS (
++  SELECT a.i, count(b.i) AS c, sum(b.v) AS s, max(b.i) AS a, min(b.i) AS z, min(b.v) AS n, max(b.v) AS m
++  FROM hours a LEFT JOIN hours b ON b.ts <= a.ts + INTERVAL '1 month 1 day' AND b.ts >= a.ts - INTERVAL '2 months' GROUP BY a.i
++)
++SELECT count(*) FROM w JOIN j USING (i) WHERE (w.c, w.s, w.a, w.z, w.n, w.m) IS DISTINCT FROM (j.c, j.s, j.a, j.z, j.n, j.m)
++----
++0
++
++# Frames that start at the first row. Their aggregates cannot remove rows.
++query I
++WITH w AS (
++  SELECT i, count(*) OVER f AS c, sum(v) OVER f AS s, first_value(i) OVER f AS a, last_value(i) OVER f AS z, min(v) OVER f AS n, count(DISTINCT v) OVER f AS d, nth_value(i, 2) OVER f AS t
++  FROM hours WINDOW f AS (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1 month' PRECEDING)
++), j AS (
++  SELECT a.i, count(b.i) AS c, sum(b.v) AS s, min(b.i) AS a, max(b.i) AS z, min(b.v) AS n, count(DISTINCT b.v) AS d, CASE WHEN count(b.i) > 1 THEN 1 END AS t
++  FROM hours a LEFT JOIN hours b ON b.ts <= a.ts - INTERVAL '1 month' GROUP BY a.i
++)
++SELECT count(*) FROM w JOIN j USING (i) WHERE (w.c, w.s, w.a, w.z, w.n, w.d, w.t) IS DISTINCT FROM (j.c, j.s, j.a, j.z, j.n, j.d, j.t)
++----
++0
++
++query I
++WITH w AS (
++  SELECT i, count(*) OVER f AS c, sum(v) OVER f AS s, last_value(i) OVER f AS z, string_agg(i, ',') OVER f AS l
++  FROM hours WINDOW f AS (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1 month' FOLLOWING)
++), j AS (
++  SELECT a.i, count(b.i) AS c, sum(b.v) AS s, max(b.i) AS z, string_agg(b.i, ',' ORDER BY b.i) AS l
++  FROM hours a LEFT JOIN hours b ON b.ts <= a.ts + INTERVAL '1 month' GROUP BY a.i
++)
++SELECT count(*) FROM w JOIN j USING (i) WHERE (w.c, w.s, w.z, w.l) IS DISTINCT FROM (j.c, j.s, j.z, j.l)
++----
++0
++
++# Many partitions, which are evaluated together
++query I
++WITH w AS (
++  SELECT i, count(*) OVER f AS c, sum(v) OVER f AS s, last_value(i) OVER f AS z, count(*) OVER g AS gc, min(v) OVER g AS gn
++  FROM hours WINDOW f AS (PARTITION BY i % 40 ORDER BY ts RANGE BETWEEN INTERVAL '1 month' PRECEDING AND UNBOUNDED FOLLOWING),
++    g AS (PARTITION BY i % 40 ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1 month' PRECEDING)
++), j AS (
++  SELECT a.i, count(b.i) FILTER (WHERE b.ts >= a.ts - INTERVAL '1 month') AS c, sum(b.v) FILTER (WHERE b.ts >= a.ts - INTERVAL '1 month') AS s, max(b.i) AS z,
++    count(b.i) FILTER (WHERE b.ts <= a.ts - INTERVAL '1 month') AS gc, min(b.v) FILTER (WHERE b.ts <= a.ts - INTERVAL '1 month') AS gn
++  FROM hours a JOIN hours b ON a.i % 40 = b.i % 40 GROUP BY a.i
++)
++SELECT count(*) FROM w JOIN j USING (i) WHERE (w.c, w.s, w.z, w.gc, w.gn) IS DISTINCT FROM (j.c, j.s, j.z, j.gc, j.gn)
++----
++0
++
++# The count goes down when the frame moves back, so the plan has to sort by it
++query I
++SELECT count(*) FROM (
++  SELECT c, lag(c) OVER () AS before FROM (
++    SELECT c FROM (SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1 month' PRECEDING) AS c FROM hours) ORDER BY c LIMIT 2000
++  )
++) WHERE c < before
++----
++0
++
++# Clocks in Berlin skipped 02:00 to 03:00 on 30 March 2025. A day after 02:30 on
++# 29 March is therefore 03:30. They showed 02:00 to 03:00 twice on 26 October. A
++# day before 02:30 on 27 October is the second 02:30, an hour after the first.
++query PIP
++SELECT ts, count(*) OVER f, last_value(ts) OVER f
++FROM (SELECT arrow_cast(column1, 'Timestamp(Second, Some("Europe/Berlin"))') AS ts FROM (VALUES
++  ('2025-03-29T01:30:00Z'), ('2025-03-30T00:30:00Z'), ('2025-03-30T01:00:00Z'), ('2025-03-30T01:30:00Z'), ('2025-03-30T02:00:00Z')))
++WINDOW f AS (ORDER BY ts RANGE BETWEEN CURRENT ROW AND INTERVAL '1 day' FOLLOWING)
++ORDER BY ts LIMIT 1
++----
++2025-03-29T02:30:00+01:00 4 2025-03-30T03:30:00+02:00
++
++query PIP
++SELECT ts, count(*) OVER f, first_value(ts) OVER f
++FROM (SELECT arrow_cast(column1, 'Timestamp(Second, Some("Europe/Berlin"))') AS ts FROM (VALUES
++  ('2025-10-26T00:00:00Z'), ('2025-10-26T00:30:00Z'), ('2025-10-26T01:00:00Z'), ('2025-10-26T01:30:00Z'), ('2025-10-27T01:30:00Z')))
++WINDOW f AS (ORDER BY ts RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW)
++ORDER BY ts DESC LIMIT 1
++----
++2025-10-27T02:30:00+01:00 2 2025-10-26T02:30:00+01:00
++
++statement ok
++DROP TABLE hours;
++
++statement ok
++reset datafusion.execution.batch_size;
++
++statement ok
++set datafusion.execution.target_partitions = 4;

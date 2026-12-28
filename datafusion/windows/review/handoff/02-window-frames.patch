@@ -1,0 +1,619 @@
+diff --git a/datafusion/expr/src/window_state.rs b/datafusion/expr/src/window_state.rs
+index 90587ca..d3fb362 100644
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -8,7 +8,9 @@ use std::{collections::VecDeque, ops::Range, sync::Arc};
+ 
+ use crate::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+ 
++use arrow::array::make_comparator;
+ use arrow::compute::kernels::sort::{LexicographicalComparator, SortColumn};
++use arrow::error::ArrowError;
+ use arrow::{
+     array::ArrayRef,
+     compute::{SortOptions, concat, concat_batches},
+@@ -16,7 +18,7 @@ use arrow::{
+     record_batch::RecordBatch,
+ };
+ use datafusion_common::{
+-    Result, ScalarValue, internal_datafusion_err, internal_err,
++    DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
+     utils::{compare_rows, get_row_at_idx, search_in_slice},
+ };
+ 
+@@ -254,7 +256,7 @@ impl WindowFrameContext {
+             // UNBOUNDED PRECEDING
+             WindowFrameBound::Preceding(ScalarValue::UInt64(None)) => 0,
+             WindowFrameBound::Preceding(ScalarValue::UInt64(Some(n))) => {
+-                idx.saturating_sub(n as usize)
++                idx.saturating_sub(usize::try_from(n).unwrap_or(usize::MAX))
+             }
+             WindowFrameBound::CurrentRow => idx,
+             // UNBOUNDED FOLLOWING
+@@ -264,9 +266,10 @@ impl WindowFrameContext {
+                 );
+             }
+             // `n` comes from the query and can be as large as `u64::MAX`
+-            WindowFrameBound::Following(ScalarValue::UInt64(Some(n))) => {
+-                std::cmp::min(idx.saturating_add(n as usize), length)
+-            }
++            WindowFrameBound::Following(ScalarValue::UInt64(Some(n))) => std::cmp::min(
++                idx.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)),
++                length,
++            ),
+             // ERRONEOUS FRAMES
+             WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => {
+                 return internal_err!("Rows should be UInt64");
+@@ -280,18 +283,17 @@ impl WindowFrameContext {
+                 );
+             }
+             WindowFrameBound::Preceding(ScalarValue::UInt64(Some(n))) => {
+-                if idx >= n as usize {
+-                    idx - n as usize + 1
+-                } else {
+-                    0
+-                }
++                let n = usize::try_from(n).unwrap_or(usize::MAX);
++                if idx >= n { idx - n + 1 } else { 0 }
+             }
+             WindowFrameBound::CurrentRow => idx + 1,
+             // UNBOUNDED FOLLOWING
+             WindowFrameBound::Following(ScalarValue::UInt64(None)) => length,
+-            WindowFrameBound::Following(ScalarValue::UInt64(Some(n))) => {
+-                std::cmp::min(idx.saturating_add(n as usize).saturating_add(1), length)
+-            }
++            WindowFrameBound::Following(ScalarValue::UInt64(Some(n))) => std::cmp::min(
++                idx.saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
++                    .saturating_add(1),
++                length,
++            ),
+             // ERRONEOUS FRAMES
+             WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => {
+                 return internal_err!("Rows should be UInt64");
+@@ -392,6 +394,49 @@ impl std::fmt::Debug for RangePeerComparator {
+     }
+ }
+ 
++// Arrow reports integer overflow separately, but date and timestamp
++// bounds currently use these two specific ComputeError diagnostics.
++// An unrelated arithmetic error must never silently widen a frame.
++fn range_offset_overflow(error: &DataFusionError) -> bool {
++    let DataFusionError::ArrowError(source, _) = error.find_root() else {
++        return false;
++    };
++    match source.as_ref() {
++        ArrowError::ArithmeticOverflow(_) => true,
++        ArrowError::ComputeError(message) => {
++            message == "Timestamp out of range"
++                || message.starts_with("Date arithmetic overflow:")
++        }
++        _ => false,
++    }
++}
++
++/// Return the target of a finite RANGE offset, or None for an insertion
++/// point beyond all non-null keys. The streaming completion check and the
++/// frame search must agree on both the target and overflow behaviour.
++pub fn range_offset_target(
++    mut value: ScalarValue,
++    delta: &ScalarValue,
++    add: bool,
++) -> Result<Option<ScalarValue>> {
++    let mut key = &mut value;
++    while let ScalarValue::Dictionary(_, inner) = key {
++        key = inner;
++    }
++    if !key.is_null() {
++        match if add {
++            key.add_checked(delta)
++        } else {
++            key.sub_checked(delta)
++        } {
++            Ok(target) => *key = target,
++            Err(e) if range_offset_overflow(&e) => return Ok(None),
++            Err(e) => return Err(e),
++        }
++    }
++    Ok(Some(value))
++}
++
+ impl WindowFrameStateRange {
+     /// Create a new object to store the search state.
+     fn new(sort_options: Vec<SortOptions>) -> Self {
+@@ -552,45 +597,37 @@ impl WindowFrameStateRange {
+             last_range.end
+         };
+         if let Some(delta) = delta {
+-            let is_descending: bool = self
+-                .sort_options
+-                .first()
+-                .ok_or_else(|| {
+-                    internal_datafusion_err!(
+-                        "Sort options unexpectedly absent in a window frame"
+-                    )
+-                })?
+-                .descending;
+-
+-            // On overflow the boundary exceeds the type's range and is
+-            // effectively unbounded within the partition. Collapse to the
+-            // partition edge rather than feeding `search_in_slice` a
+-            // wrapped-around target: PRECEDING searches reach `search_start`,
+-            // FOLLOWING searches reach `length`.
+-            let unbounded_edge = if SEARCH_SIDE { search_start } else { length };
+-            // Turn the current row values into search targets in place
+-            for value in &mut end_range {
+-                if value.is_null() {
+-                    continue;
++            let options = self.sort_options.first().ok_or_else(|| {
++                internal_datafusion_err!(
++                    "Sort options unexpectedly absent in a window frame"
++                )
++            })?;
++            // Offset RANGE has one ordering column. The planner coerces the
++            // offset to its value type. Keep the dictionary wrapper for search.
++            let [value] = end_range.as_mut_slice() else {
++                return internal_err!(
++                    "RANGE with an offset requires one ORDER BY expression"
++                );
++            };
++            let original = std::mem::replace(value, ScalarValue::Null);
++            let target =
++                range_offset_target(original, delta, SEARCH_SIDE == options.descending)?;
++            let Some(target) = target else {
++                // Both insertion sides agree strictly past the type limit.
++                // For example an upper bound below zero excludes zero itself.
++                // Keep leading and trailing NULLs outside the finite domain.
++                if SEARCH_SIDE != options.nulls_first {
++                    return Ok(if SEARCH_SIDE { search_start } else { length });
+                 }
+-                let target = if SEARCH_SIDE == is_descending {
+-                    match value.add_checked(delta) {
+-                        Ok(v) => v,
+-                        Err(_) => return Ok(unbounded_edge),
+-                    }
+-                } else if value.is_unsigned() && *value < *delta {
+-                    // NOTE: This gets a polymorphic zero without having long coercion code for ScalarValue.
+-                    //       If we decide to implement a "default" construction mechanism for ScalarValue,
+-                    //       change the following statement to use that.
+-                    value.sub(&*value)?
+-                } else {
+-                    match value.sub_checked(delta) {
+-                        Ok(v) => v,
+-                        Err(_) => return Ok(unbounded_edge),
+-                    }
+-                };
+-                *value = target;
+-            }
++                return search_in_slice(
++                    range_columns,
++                    &[],
++                    |row, _| Ok(row[0].is_null() == SEARCH_SIDE),
++                    search_start,
++                    length,
++                );
++            };
++            *value = target;
+         }
+         let compare_fn = |current: &[ScalarValue], target: &[ScalarValue]| {
+             let cmp = compare_rows(current, target, &self.sort_options)?;
+@@ -714,7 +751,7 @@ impl WindowFrameStateGroups {
+     ) -> Result<usize> {
+         let delta = if let Some(delta) = delta {
+             if let ScalarValue::UInt64(Some(value)) = delta {
+-                *value as usize
++                usize::try_from(*value).unwrap_or(usize::MAX)
+             } else {
+                 return internal_err!(
+                     "Unexpectedly got a non-UInt64 value in a GROUPS mode window frame"
+@@ -729,12 +766,12 @@ impl WindowFrameStateGroups {
+             if *group_end < length {
+                 let new_group_row = get_row_at_idx(range_columns, *group_end)?;
+                 // If last/current group keys are the same, we extend the last group:
+-                if new_group_row.eq(group_row) {
++                if window_rows_are_peers(&new_group_row, group_row)? {
+                     // Update the end boundary of the group (search right boundary):
+                     *group_end = search_in_slice(
+                         range_columns,
+                         group_row,
+-                        check_equality,
++                        window_rows_are_peers,
+                         *group_end,
+                         length,
+                     )?;
+@@ -751,7 +788,7 @@ impl WindowFrameStateGroups {
+             let group_end = search_in_slice(
+                 range_columns,
+                 &group_row,
+-                check_equality,
++                window_rows_are_peers,
+                 group_start,
+                 length,
+             )?;
+@@ -770,7 +807,7 @@ impl WindowFrameStateGroups {
+         let group_idx = if SEARCH_SIDE {
+             self.current_group_idx.saturating_sub(delta)
+         } else {
+-            self.current_group_idx + delta
++            self.current_group_idx.saturating_add(delta)
+         };
+ 
+         // Extend `group_start_indices` until it includes at least `group_idx`:
+@@ -780,7 +817,7 @@ impl WindowFrameStateGroups {
+             let group_end = search_in_slice(
+                 range_columns,
+                 &group_row,
+-                check_equality,
++                window_rows_are_peers,
+                 group_start,
+                 length,
+             )?;
+@@ -814,7 +851,7 @@ impl WindowFrameStateGroups {
+             // Window frame end, FOLLOWING n
+             (false, false) => {
+                 let group_idx = std::cmp::min(
+-                    self.current_group_idx + delta,
++                    self.current_group_idx.saturating_add(delta),
+                     self.group_end_indices.len() - 1,
+                 );
+                 self.group_end_indices[group_idx].1
+@@ -823,8 +860,56 @@ impl WindowFrameStateGroups {
+     }
+ }
+ 
+-fn check_equality(current: &[ScalarValue], target: &[ScalarValue]) -> Result<bool> {
+-    Ok(current == target)
++/// Compare saved ORDER BY keys across batches for GROUPS and streaming rank.
++/// A nested dictionary child can encode the same logical NULL using a null
++/// key or a key referencing a null value. Match Arrow's batch peer semantics
++/// without changing ScalarValue equality or hashing for unrelated operators.
++pub fn window_rows_are_peers(
++    current: &[ScalarValue],
++    target: &[ScalarValue],
++) -> Result<bool> {
++    if current.len() != target.len() {
++        return Ok(false);
++    }
++    for (left, right) in current.iter().zip(target) {
++        if left == right {
++            continue;
++        }
++        if !left.data_type().is_nested() {
++            return Ok(false);
++        }
++        if left.is_null() || right.is_null() {
++            if left.is_null() && right.is_null() {
++                continue;
++            }
++            return Ok(false);
++        }
++        // A neighbouring list may be much longer than the current group.
++        // Reject unequal lengths before building any logical null masks.
++        match (left, right) {
++            (ScalarValue::List(l), ScalarValue::List(r))
++                if l.value_length(0) != r.value_length(0) =>
++            {
++                return Ok(false);
++            }
++            (ScalarValue::LargeList(l), ScalarValue::LargeList(r))
++                if l.value_length(0) != r.value_length(0) =>
++            {
++                return Ok(false);
++            }
++            _ => {}
++        }
++        // Slicing a struct can retain a complete list child. Restrict the
++        // comparator to one row so dictionary null masks stay row-local.
++        let index = arrow::array::UInt32Array::from(vec![0]);
++        let l = arrow::compute::take(left.to_array()?.as_ref(), &index, None)?;
++        let r = arrow::compute::take(right.to_array()?.as_ref(), &index, None)?;
++        let cmp = make_comparator(l.as_ref(), r.as_ref(), SortOptions::default())?;
++        if !cmp(0, 0).is_eq() {
++            return Ok(false);
++        }
++    }
++    Ok(true)
+ }
+ 
+ #[cfg(test)]
+@@ -896,7 +981,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn range_peers_compare_nested_dictionary_nulls_logically() -> Result<()> {
++    fn range_and_groups_compare_nested_dictionary_nulls_logically() -> Result<()> {
+         use arrow::array::{DictionaryArray, Int8Array, Int32Array, ListArray};
+         use arrow::buffer::OffsetBuffer;
+         use arrow::datatypes::Int8Type;
+@@ -913,16 +998,60 @@ mod tests {
+             values,
+             None,
+         ))];
++        for units in [WindowFrameUnits::Range, WindowFrameUnits::Groups] {
++            let frame = Arc::new(WindowFrame::new_bounds(
++                units,
++                WindowFrameBound::CurrentRow,
++                WindowFrameBound::CurrentRow,
++            ));
++            let mut state = WindowFrameContext::new(frame, vec![SortOptions::default()]);
++            let mut range = 0..0;
++            for idx in 0..2 {
++                range = state.calculate_range(&columns, &range, 2, idx)?;
++                assert_eq!(range, 0..2);
++            }
++            // Extend an unfinished peer group after a batch boundary.
++            state.reset();
++            let first = [columns[0].slice(0, 1)];
++            let range = state.calculate_range(&first, &(0..0), 1, 0)?;
++            assert_eq!(range, 0..1);
++            assert_eq!(state.calculate_range(&columns, &range, 2, 1)?, 0..2);
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn offset_errors_do_not_widen_the_frame() {
++        let state = WindowFrameStateRange::new(vec![SortOptions::default()]);
++        let cols: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(vec![1, 2]))];
++        let invalid = ScalarValue::Utf8(Some("invalid offset".to_owned()));
++        let result = state.calculate_index_of_row::<true, true>(
++            &cols,
++            &(0..0),
++            0,
++            Some(&invalid),
++            2,
++        );
++        assert!(result.is_err());
++        assert!(!range_offset_overflow(
++            &ArrowError::ComputeError("not an overflow".to_owned()).into()
++        ));
++    }
++
++    #[test]
++    fn groups_offset_larger_than_partition_does_not_wrap() -> Result<()> {
++        let cols: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(vec![1, 2, 3]))];
++        let huge = WindowFrameBound::Following(ScalarValue::UInt64(Some(u64::MAX)));
+         let frame = Arc::new(WindowFrame::new_bounds(
+-            WindowFrameUnits::Range,
+-            WindowFrameBound::CurrentRow,
+-            WindowFrameBound::CurrentRow,
++            WindowFrameUnits::Groups,
++            huge.clone(),
++            huge,
+         ));
+         let mut state = WindowFrameContext::new(frame, vec![SortOptions::default()]);
+         let mut range = 0..0;
+-        for idx in 0..2 {
+-            range = state.calculate_range(&columns, &range, 2, idx)?;
+-            assert_eq!(range, 0..2);
++        for idx in 0..3 {
++            range = state.calculate_range(&cols, &range, 3, idx)?;
++            assert_eq!(range, 3..3);
+         }
+         Ok(())
+     }
+diff --git a/datafusion/functions-window/src/rank.rs b/datafusion/functions-window/src/rank.rs
+index 5f58353..6b5b709 100644
+--- a/datafusion/functions-window/src/rank.rs
++++ b/datafusion/functions-window/src/rank.rs
+@@ -14,6 +14,7 @@ use datafusion_common::arrow::datatypes::Field;
+ use datafusion_common::utils::get_row_at_idx;
+ use datafusion_common::{Result, ScalarValue, exec_err};
+ use datafusion_doc::window_doc_sections::DOC_SECTION_RANKING;
++use datafusion_expr::window_state::window_rows_are_peers;
+ use datafusion_expr::{
+     Documentation, LimitEffect, PartitionEvaluator, Signature, Volatility, WindowUDFImpl,
+ };
+@@ -272,7 +273,7 @@ impl PartitionEvaluator for RankEvaluator {
+         let new_rank_encountered =
+             if let Some(state_last_rank_data) = &self.state.last_rank_data {
+                 // if rank data changes, new rank is encountered
+-                state_last_rank_data != &last_rank_data
++                !window_rows_are_peers(state_last_rank_data, &last_rank_data)?
+             } else {
+                 // First rank seen
+                 true
+@@ -401,6 +402,35 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn streaming_rank_logical_null_peers() -> Result<()> {
++        use arrow::array::{DictionaryArray, Int8Array, Int32Array, ListArray};
++        use arrow::buffer::OffsetBuffer;
++        use arrow::datatypes::Int8Type;
++
++        let children: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
++            Int8Array::from(vec![None, Some(0), Some(1)]),
++            Arc::new(Int32Array::from(vec![None, Some(9)])),
++        )?);
++        let keys: ArrayRef = Arc::new(ListArray::new(
++            Arc::new(Field::new("item", children.data_type().clone(), true)),
++            OffsetBuffer::from_lengths([1, 1, 1]),
++            children,
++            None,
++        ));
++        for (rank, expected) in
++            [(Rank::basic(), [1, 1, 3]), (Rank::dense_rank(), [1, 1, 2])]
++        {
++            let mut evaluator =
++                rank.partition_evaluator(PartitionEvaluatorArgs::default())?;
++            for (i, value) in expected.into_iter().enumerate() {
++                let result = evaluator.evaluate(&[keys.slice(i, 1)], &(0..1))?;
++                assert_eq!(result, ScalarValue::UInt64(Some(value)));
++            }
++        }
++        Ok(())
++    }
++
+     #[test]
+     fn test_rank() -> Result<()> {
+         let r = Rank::basic();
+diff --git a/datafusion/physical-expr/src/window/window_expr.rs b/datafusion/physical-expr/src/window/window_expr.rs
+index 3ea12a3..f28628e 100644
+--- a/datafusion/physical-expr/src/window/window_expr.rs
++++ b/datafusion/physical-expr/src/window/window_expr.rs
+@@ -25,6 +25,7 @@ use datafusion_common::{
+ };
+ use datafusion_expr::window_state::{
+     PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
++    range_offset_target,
+ };
+ use datafusion_expr::{
+     Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound, WindowFrameUnits,
+@@ -614,19 +615,24 @@ fn is_end_bound_safe_for_range(
+             let Some(most_recent_ob_col) = most_recent_ob_col else {
+                 return Ok(false);
+             };
+-            let most_recent_row_value =
+-                ScalarValue::try_from_array(most_recent_ob_col, 0)?;
+-            let current_row_value = ScalarValue::try_from_array(orderby_col, idx)?;
+-
+-            if sort_options.descending {
+-                current_row_value
+-                    .sub(delta)
+-                    .map(|value| value > most_recent_row_value)
+-            } else {
+-                current_row_value
+-                    .add(delta)
+-                    .map(|value| most_recent_row_value > value)
++            if delta.is_null() || most_recent_ob_col.is_empty() {
++                return Ok(false);
+             }
++            let recent = ScalarValue::try_from_array(most_recent_ob_col, 0)?;
++            let current = ScalarValue::try_from_array(orderby_col, idx)?;
++            let Some(target) =
++                range_offset_target(current, delta, !sort_options.descending)?
++            else {
++                // A following overflow is beyond every finite key. Only
++                // trailing NULLs prove that no more finite keys can arrive.
++                return Ok(!sort_options.nulls_first && recent.is_null());
++            };
++            Ok(datafusion_common::utils::compare_rows(
++                &[target],
++                &[recent],
++                std::slice::from_ref(sort_options),
++            )?
++            .is_lt())
+         }
+     }
+ }
+@@ -669,7 +675,7 @@ fn is_end_bound_safe_for_groups(
+         }
+         WindowFrameBound::Following(ScalarValue::UInt64(Some(offset))) => {
+             let delta = state.group_end_indices.len() - state.current_group_idx;
+-            if delta == (*offset as usize) + 1 {
++            if delta.checked_sub(1).and_then(|n| u64::try_from(n).ok()) == Some(*offset) {
+                 is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
+             } else {
+                 Ok(false)
+@@ -928,6 +934,53 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn range_completion_uses_checked_dict_targets() -> Result<()> {
++        use arrow::array::{DictionaryArray, Int8Array};
++        use arrow::datatypes::Int8Type;
++        use datafusion_expr::WindowFrameBound;
++
++        let keys: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
++            Int8Array::from(vec![0, 1, 2]),
++            Arc::new(Int8Array::from(vec![Some(126), Some(127), None])),
++        )?);
++        let bound = WindowFrameBound::Following(ScalarValue::Int8(Some(1)));
++        let options = SortOptions {
++            descending: false,
++            nulls_first: false,
++        };
++        for (idx, recent, expected) in
++            [(0, 1, false), (1, 1, false), (1, 2, true), (2, 2, false)]
++        {
++            let safe = super::is_end_bound_safe_for_range(
++                &bound,
++                &keys,
++                Some(&keys.slice(recent, 1)),
++                &options,
++                idx,
++                &mut None,
++            )?;
++            assert_eq!(safe, expected);
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn maximum_groups_offset_never_wraps() -> Result<()> {
++        use datafusion_expr::WindowFrameBound;
++        let state = super::WindowFrameStateGroups::default();
++        let array: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
++        assert!(!super::is_end_bound_safe_for_groups(
++            &WindowFrameBound::Following(ScalarValue::UInt64(Some(u64::MAX))),
++            &state,
++            &array,
++            None,
++            &SortOptions::default(),
++            &mut None,
++        )?);
++        Ok(())
++    }
++
+     #[test]
+     fn test_is_row_ahead() -> Result<()> {
+         let old_values: ArrayRef =
+diff --git a/datafusion/sqllogictest/test_files/window_frame_membership.slt b/datafusion/sqllogictest/test_files/window_frame_membership.slt
+new file mode 100644
+index 0000000..0812723
+--- /dev/null
++++ b/datafusion/sqllogictest/test_files/window_frame_membership.slt
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++# #28063. Offsets refer to dictionary values, not the storage keys.
++query III
++WITH d AS (
++  SELECT id, arrow_cast(o, 'Dictionary(Int16, Int32)') AS k, v
++  FROM (VALUES (1,10,1),(2,10,2),(3,20,4),(4,30,8),(5,NULL,16)) AS b(id,o,v)
++)
++SELECT id, sum(v) OVER (ORDER BY k RANGE BETWEEN 10 PRECEDING AND CURRENT ROW),
++  count(*) OVER (ORDER BY k RANGE BETWEEN 0 FOLLOWING AND 0 FOLLOWING)
++FROM d ORDER BY id;
++----
++1 3 2
++2 3 2
++3 7 1
++4 12 1
++5 16 1
++
++# Zero is not a member when both endpoints lie strictly below zero.
++query III
++WITH d AS (
++  SELECT id, arrow_cast(x, 'UInt32') AS k
++  FROM (VALUES (1,0),(2,1),(3,4),(4,NULL)) AS b(id,x)
++)
++SELECT id, count(*) OVER (ORDER BY k ASC RANGE BETWEEN 2 PRECEDING AND 2 PRECEDING),
++  count(*) OVER (ORDER BY k DESC RANGE BETWEEN 2 FOLLOWING AND 2 FOLLOWING)
++FROM d ORDER BY id;
++----
++1 0 0
++2 0 0
++3 0 0
++4 1 1
++
++# Finite offsets past a type boundary never absorb or skip the NULL peer group.
++query IIII
++WITH d AS (
++  SELECT id, arrow_cast(x, 'Dictionary(Int16, Int8)') AS k
++  FROM (VALUES (1,-128),(2,127),(3,NULL),(4,NULL)) AS b(id,x)
++)
++SELECT id,
++  count(*) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW),
++  count(*) OVER (ORDER BY k NULLS LAST RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING),
++  count(*) OVER (ORDER BY k NULLS LAST RANGE BETWEEN 1 FOLLOWING AND 1 FOLLOWING)
++FROM d ORDER BY id;
++----
++1 1 1 0
++2 1 1 0
++3 2 2 2
++4 2 2 2

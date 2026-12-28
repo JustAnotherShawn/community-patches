@@ -1,0 +1,146 @@
+diff --git a/datafusion/expr/src/window_state.rs b/datafusion/expr/src/window_state.rs
+index 89294ab..060f044 100644
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -15,7 +15,7 @@ use arrow::error::ArrowError;
+ use arrow::{
+     array::ArrayRef,
+     compute::{SortOptions, concat, concat_batches},
+-    datatypes::{DataType, IntervalMonthDayNano, SchemaRef, TimeUnit},
++    datatypes::{DataType, SchemaRef, TimeUnit},
+     record_batch::RecordBatch,
+ };
+ use chrono::{DateTime, Days, MappedLocalTime, Months, NaiveDateTime, Offset, TimeZone};
+@@ -533,16 +533,26 @@ fn shift_date(
+     delta: &ScalarValue,
+     add: bool,
+ ) -> Option<Option<ScalarValue>> {
+-    use ScalarValue::*;
+-    const DAY_NANOS: i128 = 86_400_000_000_000;
+-
+     let (months, days, nanos) = interval_parts(delta)?;
+     let sign = if add { 1 } else { -1 };
+-    let (months, days, nanos) = (
++    shift_date_parts(
++        key,
+         sign * i128::from(months),
+         sign * i128::from(days),
+         sign * i128::from(nanos),
+-    );
++    )
++}
++
++// A conservative pruning target can require more bits than an Arrow interval.
++fn shift_date_parts(
++    key: &ScalarValue,
++    months: i128,
++    days: i128,
++    nanos: i128,
++) -> Option<Option<ScalarValue>> {
++    use ScalarValue::*;
++    const DAY_NANOS: i128 = 86_400_000_000_000;
++
+     let shift = |value: i64, units_per_day: i128| {
+         let value = i128::from(value);
+         let day = value.div_euclid(units_per_day);
+@@ -738,23 +748,22 @@ pub fn range_offset_steps_back(
+ }
+ 
+ /// The target that the targets of `value` and of all later rows are at or after.
+-/// Returns `None` if the interval type cannot represent the offset to it.
++/// The outer `None` denotes an unsupported calculation, the inner an out-of-range target.
+ fn settled_offset_target(
+     mut value: ScalarValue,
+     delta: &ScalarValue,
+     add: bool,
+     descending: bool,
+     steps: BackwardSteps,
+-) -> Option<Result<Option<ScalarValue>>> {
++) -> Option<Option<ScalarValue>> {
+     let (months, days, nanos) = interval_parts(delta)?;
+-    let sign = if add == descending { 1 } else { -1 };
+-    // Dates ignore a part of a day
+-    let days = days.checked_add(sign * (steps.max_hours / 24))?;
+-    let hours = i64::from(sign * (steps.max_hours % 24));
+-    let nanos = nanos.checked_add(hours * 3_600_000_000_000)?;
+-    let delta = ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+-        months, days, nanos,
+-    )));
++    // The guard is relative to the sort direction, independent of the bound.
++    // Narrowing it back to an interval here can disable pruning forever.
++    let sign: i128 = if add { 1 } else { -1 };
++    let guard: i128 = if descending { 1 } else { -1 };
++    let days = sign * i128::from(days) + guard * i128::from(steps.max_hours / 24);
++    let nanos = sign * i128::from(nanos)
++        + guard * i128::from(steps.max_hours % 24) * 3_600_000_000_000;
+     let mut key = &mut value;
+     while let ScalarValue::Dictionary(_, inner) = key {
+         key = inner;
+@@ -766,7 +775,14 @@ fn settled_offset_target(
+     {
+         *zone = None;
+     }
+-    Some(range_offset_target(value, &delta, add))
++    if !key.is_null() {
++        let Some(target) = shift_date_parts(key, sign * i128::from(months), days, nanos)?
++        else {
++            return Some(None);
++        };
++        *key = target;
++    }
++    Some(Some(value))
+ }
+ 
+ /// Like [`search_in_slice`], for a result that can also be before `hint`
+@@ -1065,7 +1081,7 @@ impl WindowFrameStateRange {
+                         match settled_offset_target(
+                             original, delta, add, descending, steps,
+                         ) {
+-                            Some(target) => target,
++                            Some(target) => Ok(target),
+                             None => return Ok(search_start),
+                         }
+                     }
+@@ -1416,7 +1432,7 @@ mod tests {
+     use super::*;
+ 
+     use arrow::array::{Float64Array, UInt64Array};
+-    use arrow::datatypes::{Field, Schema};
++    use arrow::datatypes::{Field, IntervalMonthDayNano, Schema};
+ 
+     #[test]
+     fn civil_shift_checks_local_clock_limits() {
+@@ -1434,6 +1450,33 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn guard_wider_than_interval_still_prunes() {
++        // Both offsets are 23 hours on a UTC clock. The second has no
++        // room left in its nanosecond field for the two extra hours.
++        let key = ScalarValue::TimestampSecond(Some(0), Some("Etc/UTC".into()));
++        for (days, hours) in [(1, -1_i64), (-106_751, 2_562_047)] {
++            let delta = ScalarValue::IntervalMonthDayNano(Some(
++                IntervalMonthDayNano::new(0, days, hours * 3_600_000_000_000),
++            ));
++            let steps = range_offset_steps_back(&delta, &key.data_type()).unwrap();
++            for (add, descending, expected) in [
++                (false, false, -49),
++                (true, false, -3),
++                (true, true, 49),
++                (false, true, 3),
++            ] {
++                assert_eq!(
++                    settled_offset_target(key.clone(), &delta, add, descending, steps),
++                    Some(Some(ScalarValue::TimestampSecond(
++                        Some(expected * 3600),
++                        None
++                    )))
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn nested_range_peers_across_cloning_and_pruning() -> Result<()> {
+         use arrow::array::ListArray;

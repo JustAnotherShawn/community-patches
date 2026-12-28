@@ -1,0 +1,100 @@
+--- a/datafusion/core/src/physical_planner.rs
++++ b/datafusion/core/src/physical_planner.rs
+@@ -2962,11 +2962,16 @@
+ /// The order of the values does not tell, as they compare by their months, then
+ /// days, then nanoseconds: `59 DAY` is less than `1 MONTH`, `36 HOUR` than `1 DAY`.
+ fn can_interval_be_as_long(lhs: &ScalarValue, rhs: &ScalarValue) -> bool {
+-    let (
+-        ScalarValue::IntervalMonthDayNano(Some(lhs)),
+-        ScalarValue::IntervalMonthDayNano(Some(rhs)),
+-    ) = (lhs, rhs)
+-    else {
++    let parts = |value: &ScalarValue| match value {
++        ScalarValue::IntervalMonthDayNano(Some(v)) => {
++            Some((v.months, v.days, v.nanoseconds))
++        }
++        ScalarValue::IntervalDayTime(Some(v)) => {
++            Some((0, v.days, i64::from(v.milliseconds) * 1_000_000))
++        }
++        _ => None,
++    };
++    let (Some(lhs), Some(rhs)) = (parts(lhs), parts(rhs)) else {
+         return false;
+     };
+     const HOUR: i128 = 3_600_000_000_000;
+@@ -2976,10 +2981,10 @@
+     };
+     // The least that `rhs` is longer by. A month has 28 to 31 days, and a day
+     // has 23 to 25 hours where clocks change.
+-    least(lhs.months, rhs.months, [28 * 23, 31 * 25])
+-        + least(lhs.days, rhs.days, [23, 25])
+-        + i128::from(rhs.nanoseconds)
+-        - i128::from(lhs.nanoseconds)
++    least(lhs.0, rhs.0, [28 * 23, 31 * 25])
++        + least(lhs.1, rhs.1, [23, 25])
++        + i128::from(rhs.2)
++        - i128::from(lhs.2)
+         <= 0
+ }
+ 
+@@ -4164,23 +4169,7 @@
+             let nanoseconds = hours * 3_600_000_000_000;
+             ScalarValue::new_interval_mdn(months, days, nanoseconds)
+         };
+-        for (long, short, expected) in [
+-            ((0, 5, 0), (0, 3, 0), true),
+-            ((0, 3, 0), (0, 5, 0), false),
+-            ((0, 23, 0), (0, 24, 0), false),
+-            ((0, 0, 1), (0, 0, 2), false),
+-            // More of a smaller unit can be longer
+-            ((0, 59, 0), (1, 0, 0), true),
+-            ((0, 0, 36), (0, 1, 0), true),
+-            ((0, 400, 0), (12, 0, 0), true),
+-            ((0, 0, 12), (0, 1, 0), false),
+-            ((0, 5, 0), (1, 0, 0), false),
+-            // It depends on the date
+-            ((1, 0, 0), (0, 30, 0), true),
+-            ((0, 30, 0), (1, 0, 0), true),
+-            ((0, 0, 24), (0, 1, 0), true),
+-        ] {
+-            let (long, short) = (interval(long), interval(short));
++        let check = |long: ScalarValue, short: ScalarValue, expected: bool| {
+             let preceding = WindowFrame::new_bounds(
+                 WindowFrameUnits::Range,
+                 WindowFrameBound::Preceding(long.clone()),
+@@ -4202,7 +4191,35 @@
+                 expected,
+                 "{message}"
+             );
++        };
++        for (long, short, expected) in [
++            ((0, 5, 0), (0, 3, 0), true),
++            ((0, 3, 0), (0, 5, 0), false),
++            ((0, 23, 0), (0, 24, 0), false),
++            ((0, 0, 1), (0, 0, 2), false),
++            // More of a smaller unit can be longer
++            ((0, 59, 0), (1, 0, 0), true),
++            ((0, 0, 36), (0, 1, 0), true),
++            ((0, 400, 0), (12, 0, 0), true),
++            ((0, 0, 12), (0, 1, 0), false),
++            ((0, 5, 0), (1, 0, 0), false),
++            // It depends on the date
++            ((1, 0, 0), (0, 30, 0), true),
++            ((0, 30, 0), (1, 0, 0), true),
++            ((0, 0, 24), (0, 1, 0), true),
++        ] {
++            check(interval(long), interval(short), expected);
+         }
++
++        // Plans that are not from SQL can have this type, also together with the other
++        let day_time =
++            |days, hours: i32| ScalarValue::new_interval_dt(days, hours * 3_600_000);
++        check(day_time(0, 36), day_time(1, 0), true);
++        check(day_time(0, 12), day_time(1, 0), false);
++        check(day_time(0, 2), day_time(1, -23), true);
++        check(day_time(59, 0), interval((1, 0, 0)), true);
++        check(interval((0, 0, 36)), day_time(1, 0), true);
++        check(interval((0, 0, 12)), day_time(1, 0), false);
+     }
+ 
+     fn make_session_state() -> SessionState {

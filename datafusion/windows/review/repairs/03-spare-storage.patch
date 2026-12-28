@@ -1,0 +1,40 @@
+diff --git a/datafusion/physical-expr/src/window/window_expr.rs b/datafusion/physical-expr/src/window/window_expr.rs
+index eb894ce..6dada69 100644
+--- a/datafusion/physical-expr/src/window/window_expr.rs
++++ b/datafusion/physical-expr/src/window/window_expr.rs
+@@ -630,7 +630,10 @@ impl Accumulator for RewindingAccumulator {
+ 
+     fn size(&self) -> usize {
+         let spares = self.spares.iter().map(|(_, spare)| spare.size());
+-        size_of::<Self>() + self.current.size() + spares.sum::<usize>()
++        size_of::<Self>()
++            + self.current.size()
++            + self.spares.capacity() * size_of::<(usize, Box<dyn Accumulator>)>()
++            + spares.sum::<usize>()
+     }
+ 
+     fn state(&mut self) -> Result<Vec<ScalarValue>> {
+@@ -1102,6 +1105,23 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn rewinding_size_includes_reserved_slots() {
++        let make = || Box::new(CallCountingAccumulator { calls: 0 });
++        let mut acc = super::RewindingAccumulator {
++            current: make(),
++            n_seen: 0,
++            spares: Vec::with_capacity(8),
++        };
++        acc.spares.push((0, make()));
++        assert_eq!(
++            acc.size(),
++            size_of_val(&acc)
++                + 2 * size_of::<CallCountingAccumulator>()
++                + acc.spares.capacity() * size_of::<(usize, Box<dyn Accumulator>)>()
++        );
++    }
++
+     #[test]
+     fn aggregate_state_errors_on_second_call() -> Result<()> {
+         // `Accumulator::state()` is a destructive read for several built-in

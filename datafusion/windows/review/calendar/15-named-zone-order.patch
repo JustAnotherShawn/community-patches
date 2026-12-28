@@ -1,0 +1,132 @@
+diff --git a/datafusion/core/src/physical_planner.rs b/datafusion/core/src/physical_planner.rs
+index 3d384fd..139d44f 100644
+--- a/datafusion/core/src/physical_planner.rs
++++ b/datafusion/core/src/physical_planner.rs
+@@ -2961,7 +2961,15 @@ fn is_identity_assignment(expr: &Expr, column_name: &str) -> bool {
+ /// Whether the interval `lhs` is at least as long as `rhs` from some dates.
+ /// The order of the values does not tell, as they compare by their months, then
+ /// days, then nanoseconds: `59 DAY` is less than `1 MONTH`, `36 HOUR` than `1 DAY`.
+-fn can_interval_be_as_long(lhs: &ScalarValue, rhs: &ScalarValue) -> bool {
++fn can_interval_be_as_long(
++    lhs: &ScalarValue,
++    rhs: &ScalarValue,
++    key: Option<&DataType>,
++) -> bool {
++    let mut key = key;
++    while let Some(DataType::Dictionary(_, inner)) = key {
++        key = Some(inner.as_ref());
++    }
+     let parts = |value: &ScalarValue| match value {
+         ScalarValue::IntervalYearMonth(Some(months)) => Some((*months, 0, 0)),
+         ScalarValue::IntervalMonthDayNano(Some(v)) => {
+@@ -2980,13 +2988,28 @@ fn can_interval_be_as_long(lhs: &ScalarValue, rhs: &ScalarValue) -> bool {
+         let units = i128::from(rhs) - i128::from(lhs);
+         (units * hours[0]).min(units * hours[1]) * HOUR
+     };
+-    // The least that `rhs` is longer by. A month has 28 to 31 days, and a day
+-    // has 23 to 25 hours where clocks change.
+-    least(lhs.0, rhs.0, [28 * 23, 31 * 25])
+-        + least(lhs.1, rhs.1, [23, 25])
+-        + i128::from(rhs.2)
+-        - i128::from(lhs.2)
+-        <= 0
++    let elapsed = i128::from(rhs.2) - i128::from(lhs.2);
++    // A named zone can skip a whole day (e.g. Apia, December 2011).
++    // Apply the offset spread once per distinct calendar operation, not
++    // once per day. Identical calendar parts cancel even across a gap.
++    if let Some(DataType::Timestamp(_, Some(zone))) = key
++        && !zone.starts_with(['+', '-'])
++        && !zone.starts_with("Etc/")
++        && !matches!(zone.as_ref(), "UTC" | "GMT" | "UCT" | "Zulu" | "Universal")
++    {
++        let different_months = lhs.0 != rhs.0;
++        let different_days = lhs.1 != rhs.1 || (different_months && lhs.1 != 0);
++        // As in range_offset_steps_back, 26 hours covers the full offset
++        // spread within any one zone in the bundled time zone database.
++        let leeway =
++            (i128::from(different_months) + i128::from(different_days)) * 26 * HOUR;
++        return least(lhs.0, rhs.0, [28 * 24, 31 * 24])
++            + least(lhs.1, rhs.1, [24, 24])
++            + elapsed
++            <= leeway;
++    }
++    // Keep the existing type-independent planner check for other keys.
++    least(lhs.0, rhs.0, [28 * 23, 31 * 25]) + least(lhs.1, rhs.1, [23, 25]) + elapsed <= 0
+ }
+ 
+ /// Check if window bounds are valid after schema information is available, and
+@@ -2995,17 +3018,21 @@ fn can_interval_be_as_long(lhs: &ScalarValue, rhs: &ScalarValue) -> bool {
+ /// OVER (ORDER BY a RANGES BETWEEN 3 PRECEDING AND 5 PRECEDING)
+ /// OVER (ORDER BY a RANGES BETWEEN INTERVAL '3 DAY' PRECEDING AND '5 DAY' PRECEDING)  are rejected
+ pub fn is_window_frame_bound_valid(window_frame: &WindowFrame) -> bool {
++    valid_frame_bounds(window_frame, None)
++}
++
++fn valid_frame_bounds(window_frame: &WindowFrame, key: Option<&DataType>) -> bool {
+     match (&window_frame.start_bound, &window_frame.end_bound) {
+         (WindowFrameBound::Following(_), WindowFrameBound::Preceding(_))
+         | (WindowFrameBound::Following(_), WindowFrameBound::CurrentRow)
+         | (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_)) => false,
+         (WindowFrameBound::Preceding(lhs), WindowFrameBound::Preceding(rhs)) => {
+             !rhs.is_null()
+-                && (lhs.is_null() || lhs >= rhs || can_interval_be_as_long(lhs, rhs))
++                && (lhs.is_null() || lhs >= rhs || can_interval_be_as_long(lhs, rhs, key))
+         }
+         (WindowFrameBound::Following(lhs), WindowFrameBound::Following(rhs)) => {
+             !lhs.is_null()
+-                && (rhs.is_null() || lhs <= rhs || can_interval_be_as_long(rhs, lhs))
++                && (rhs.is_null() || lhs <= rhs || can_interval_be_as_long(rhs, lhs, key))
+         }
+         _ => true,
+     }
+@@ -3057,7 +3084,17 @@ pub fn create_window_expr_with_name(
+                 planning_ctx,
+             )?;
+ 
+-            if !is_window_frame_bound_valid(window_frame) {
++            let valid = match order_by.as_slice() {
++                [key]
++                    if window_frame.units == datafusion_expr::WindowFrameUnits::Range
++                        && !window_frame.free_range() =>
++                {
++                    let key_type = key.expr.data_type(physical_schema.as_ref())?;
++                    valid_frame_bounds(window_frame, Some(&key_type))
++                }
++                _ => is_window_frame_bound_valid(window_frame),
++            };
++            if !valid {
+                 return plan_err!(
+                     "Invalid window frame: start bound ({}) cannot be larger than end bound ({})",
+                     window_frame.start_bound,
+@@ -4228,6 +4265,31 @@ mod tests {
+         check(day_time(5, 0), month, false);
+     }
+ 
++    #[test]
++    fn named_zone_frame_order_can_depend_on_the_row() {
++        use arrow::datatypes::TimeUnit;
++        let key = |z: &str| DataType::Timestamp(TimeUnit::Millisecond, Some(z.into()));
++        let apia = key("Pacific/Apia");
++        let day = ScalarValue::new_interval_dt(1, 0);
++        let hours = |h: i32| ScalarValue::new_interval_dt(0, h * 3_600_000);
++        let possible = |far, near, key: &DataType| {
++            let frame = WindowFrame::new_bounds(
++                WindowFrameUnits::Range,
++                WindowFrameBound::Preceding(far),
++                WindowFrameBound::Preceding(near),
++            );
++            valid_frame_bounds(&frame, Some(key))
++        };
++        assert!(possible(hours(12), day.clone(), &apia));
++        let dict = DataType::Dictionary(Box::new(DataType::Int8), Box::new(apia.clone()));
++        assert!(possible(hours(12), day.clone(), &dict));
++        for z in ["UTC", "+10:00", "Etc/UTC"] {
++            assert!(!possible(hours(12), day.clone(), &key(z)));
++        }
++        assert!(!possible(hours(12), hours(13), &apia));
++        assert!(!possible(day, ScalarValue::new_interval_dt(3, 0), &apia));
++    }
++
+     fn make_session_state() -> SessionState {
+         let runtime = Arc::new(RuntimeEnv::default());
+         let config = SessionConfig::new().with_target_partitions(4);

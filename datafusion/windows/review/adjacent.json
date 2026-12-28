@@ -1,0 +1,32 @@
+{
+  "previous": {
+    "tree": "373eb765e03b94be67686b87f2f144826416ad9d",
+    "log_sha256": "493fabecefd0ee3af537958bc4ce14833ced31465c3cbb63257182bcfa017cca",
+    "probe_sha256": "c5d7851067935f821982951ffbc1be746062cbde95c420be59009e0f35b7b02b",
+    "adjacent_double": 323,
+    "adjacent_single": 296,
+    "additional_hand_cases": 3,
+    "printed_repeated": 800,
+    "widened_repeated": 6
+  },
+  "ascending": {
+    "tree": "cfc1a92de5ada78ef6d59c5baaba48a71726218f",
+    "log_sha256": "2849d7493807d6f95849c9c1ecdb4dc66499f3dcf137039f93a9d8c959fc7b61",
+    "probe_sha256": "c5d7851067935f821982951ffbc1be746062cbde95c420be59009e0f35b7b02b",
+    "adjacent_double": 400,
+    "adjacent_single": 400,
+    "additional_hand_cases": 6,
+    "printed_repeated": 800,
+    "widened_repeated": 6
+  },
+  "descending": {
+    "tree": "cfc1a92de5ada78ef6d59c5baaba48a71726218f",
+    "log_sha256": "40bc6293bb2209b279869060e63af34869e242c51c39decbc688eff6ad4c93f0",
+    "probe_sha256": "db3043d9029db965b090d30af206266f7a3912c85c3214cbb05b13e0cc0f6381",
+    "adjacent_double": 400,
+    "adjacent_single": 400,
+    "additional_hand_cases": 6,
+    "printed_repeated": 800,
+    "widened_repeated": 6
+  }
+}

@@ -1,0 +1,3301 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c06399b..9a580fd 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2390,6 +2390,7 @@ dependencies = [
+  "hashbrown 0.17.2",
+  "itertools 0.16.0",
+  "log",
++ "num-bigint 0.5.1",
+  "num-traits",
+  "rand 0.9.4",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index b826399..bbbafde 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -161,6 +161,7 @@ liblzma = { version = "0.4.6", features = ["static"] }
+ log = "^0.4"
+ loom = "0.7"
+ memchr = "2.8.1"
++num-bigint = "0.5"
+ num-traits = { version = "0.2" }
+ object_store = { version = "0.14.2", default-features = false }
+ parking_lot = "0.13"
+diff --git a/datafusion/expr/src/udaf.rs b/datafusion/expr/src/udaf.rs
+index 8c58a76..3e73e00 100644
+--- a/datafusion/expr/src/udaf.rs
++++ b/datafusion/expr/src/udaf.rs
+@@ -278,6 +278,15 @@ impl AggregateUDF {
+         self.inner.create_sliding_accumulator(args)
+     }
+ 
++    /// See [`AggregateUDFImpl::create_expanding_accumulator`].
++    pub fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        self.inner.create_expanding_accumulator(args, needs_state)
++    }
++
+     pub fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+         self.inner.coerce_types(arg_types)
+     }
+@@ -704,6 +713,19 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
+         self.accumulator(args)
+     }
+ 
++    /// Creates an accumulator for a growing window. The default uses the
++    /// ordinary aggregate. Override this to keep results consistent with
++    /// sliding frames when the planner reverses the input. If `needs_state`
++    /// is true, the accumulator must expose the ordinary aggregate state
++    /// for window state observers.
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        _needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        self.accumulator(args)
++    }
++
+     /// Sets the indicator whether ordering requirements of the AggregateUDFImpl is
+     /// satisfied by its input. If this is not the case, UDFs with order
+     /// sensitivity `AggregateOrderSensitivity::Beneficial` can still produce
+@@ -1685,6 +1707,14 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
+         self.inner.create_sliding_accumulator(args)
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        self.inner.create_expanding_accumulator(args, needs_state)
++    }
++
+     fn with_beneficial_ordering(
+         self: Arc<Self>,
+         beneficial_ordering: bool,
+diff --git a/datafusion/functions-aggregate/Cargo.toml b/datafusion/functions-aggregate/Cargo.toml
+index 60b923f..5c3b46d 100644
+--- a/datafusion/functions-aggregate/Cargo.toml
++++ b/datafusion/functions-aggregate/Cargo.toml
+@@ -42,6 +42,7 @@ half = { workspace = true }
+ hashbrown = { workspace = true }
+ itertools = { workspace = true }
+ log = { workspace = true }
++num-bigint = { workspace = true }
+ num-traits = { workspace = true }
+ 
+ [dev-dependencies]
+diff --git a/datafusion/functions-aggregate/src/average.rs b/datafusion/functions-aggregate/src/average.rs
+index 2b582e6..2d628e7 100644
+--- a/datafusion/functions-aggregate/src/average.rs
++++ b/datafusion/functions-aggregate/src/average.rs
+@@ -276,6 +276,28 @@ impl AggregateUDFImpl for Avg {
+         }
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        _needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        self.create_sliding_accumulator(args)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if !args.is_distinct
++            && args.return_type() == &DataType::Float64
++            && matches!(args.expr_fields, [field] if field.data_type() == &DataType::Float64)
++        {
++            Ok(crate::sliding_variance::for_sum(true))
++        } else {
++            self.accumulator(args)
++        }
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         let data_type = acc_args.expr_fields[0].data_type();
+         use DataType::*;
+diff --git a/datafusion/functions-aggregate/src/correlation.rs b/datafusion/functions-aggregate/src/correlation.rs
+index 9252f58..6103192 100644
+--- a/datafusion/functions-aggregate/src/correlation.rs
++++ b/datafusion/functions-aggregate/src/correlation.rs
+@@ -95,6 +95,26 @@ impl AggregateUDFImpl for Correlation {
+         Ok(DataType::Float64)
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        Ok(crate::sliding_variance::for_pair(
++            crate::sliding_variance::PairKind::Corr,
++        ))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return not_impl_err!("CORR(DISTINCT) aggregations are not available");
+diff --git a/datafusion/functions-aggregate/src/covariance.rs b/datafusion/functions-aggregate/src/covariance.rs
+index 66fe6a3..21eefef 100644
+--- a/datafusion/functions-aggregate/src/covariance.rs
++++ b/datafusion/functions-aggregate/src/covariance.rs
+@@ -105,6 +105,26 @@ impl AggregateUDFImpl for CovarianceSample {
+         .collect())
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        Ok(crate::sliding_variance::for_pair(
++            crate::sliding_variance::PairKind::CovarSamp,
++        ))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return not_impl_err!("COVAR_SAMP(DISTINCT) aggregations are not available");
+@@ -195,6 +215,26 @@ impl AggregateUDFImpl for CovariancePopulation {
+         .collect())
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        Ok(crate::sliding_variance::for_pair(
++            crate::sliding_variance::PairKind::CovarPop,
++        ))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return not_impl_err!("COVAR_POP(DISTINCT) aggregations are not available");
+diff --git a/datafusion/functions-aggregate/src/lib.rs b/datafusion/functions-aggregate/src/lib.rs
+index 235a151..c6d7556 100644
+--- a/datafusion/functions-aggregate/src/lib.rs
++++ b/datafusion/functions-aggregate/src/lib.rs
+@@ -79,6 +79,7 @@ pub mod sum;
+ pub mod variance;
+ 
+ pub mod planner;
++mod sliding_variance;
+ mod utils;
+ 
+ use crate::approx_percentile_cont::approx_percentile_cont_udaf;
+diff --git a/datafusion/functions-aggregate/src/regr.rs b/datafusion/functions-aggregate/src/regr.rs
+index a2d32a5..e6cb461 100644
+--- a/datafusion/functions-aggregate/src/regr.rs
++++ b/datafusion/functions-aggregate/src/regr.rs
+@@ -467,6 +467,37 @@ impl AggregateUDFImpl for Regr {
+         self.regr_type != RegrType::Count
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        use crate::sliding_variance::PairKind;
++
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        let kind = match self.regr_type {
++            RegrType::Count => return self.accumulator(args),
++            RegrType::Slope => PairKind::Slope,
++            RegrType::Intercept => PairKind::Intercept,
++            RegrType::R2 => PairKind::R2,
++            RegrType::AvgX => PairKind::AvgX,
++            RegrType::AvgY => PairKind::AvgY,
++            RegrType::SXX => PairKind::Sxx,
++            RegrType::SYY => PairKind::Syy,
++            RegrType::SXY => PairKind::Sxy,
++        };
++        Ok(crate::sliding_variance::for_pair(kind))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return not_impl_err!(
+diff --git a/datafusion/functions-aggregate/src/sliding_variance.rs b/datafusion/functions-aggregate/src/sliding_variance.rs
+new file mode 100644
+index 0000000..31a9e31
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/sliding_variance.rs
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++//! Reversible statistics for non-distinct sliding windows.
++//! The physical window supplies the departing rows, so no row queue is needed.
++//! Ordinary aggregates keep their own mergeable state.
++
++mod bounds;
++mod exact;
++mod moments;
++#[cfg(test)]
++mod rounding_tests;
++mod stats;
++pub(super) use stats::{PairKind, for_pair, for_sum};
++
++use std::mem::size_of_val;
++
++use arrow::array::ArrayRef;
++use datafusion_common::cast::as_float64_array;
++use datafusion_common::{Result, ScalarValue, not_impl_err};
++use datafusion_expr::function::AccumulatorArgs;
++use datafusion_expr::{Accumulator, AggregateUDFImpl};
++use datafusion_functions_aggregate_common::stats::StatsType;
++use moments::Adaptive;
++
++/// Reuse the same arithmetic on growing and retracting frames. Only callers
++/// requesting partition state need the ordinary mergeable moments alongside it.
++pub(super) fn expanding(
++    fun: &dyn AggregateUDFImpl,
++    args: AccumulatorArgs,
++    needs_state: bool,
++) -> Result<Box<dyn Accumulator>> {
++    use arrow::datatypes::DataType;
++    if args.is_distinct
++        || args.return_type() != &DataType::Float64
++        || args
++            .expr_fields
++            .iter()
++            .any(|f| f.data_type() != &DataType::Float64)
++    {
++        return fun.accumulator(args);
++    }
++    if !needs_state {
++        return fun.create_sliding_accumulator(args);
++    }
++    Ok(Box::new(Observed {
++        result: fun.create_sliding_accumulator(args.clone())?,
++        partial: fun.accumulator(args)?,
++    }))
++}
++
++#[derive(Debug)]
++struct Observed {
++    result: Box<dyn Accumulator>,
++    partial: Box<dyn Accumulator>,
++}
++
++impl Accumulator for Observed {
++    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        self.result.update_batch(values)?;
++        self.partial.update_batch(values)
++    }
++
++    fn evaluate(&mut self) -> Result<ScalarValue> {
++        self.result.evaluate()
++    }
++
++    fn state(&mut self) -> Result<Vec<ScalarValue>> {
++        self.partial.state()
++    }
++
++    fn size(&self) -> usize {
++        size_of_val(self) + self.result.size() + self.partial.size()
++    }
++
++    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
++        not_impl_err!("A window result cannot be reconstructed from rounded moments")
++    }
++}
++
++#[derive(Debug)]
++pub(super) enum Output {
++    Variance,
++    Stddev,
++}
++
++#[derive(Debug)]
++struct SlidingVariance {
++    moments: Adaptive,
++    stats: StatsType,
++    output: Output,
++}
++
++pub(super) fn make(stats: StatsType, output: Output) -> Box<dyn Accumulator> {
++    Box::new(SlidingVariance {
++        moments: Adaptive::new(),
++        stats,
++        output,
++    })
++}
++
++impl Accumulator for SlidingVariance {
++    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        for x in as_float64_array(&values[0])?.iter().flatten() {
++            self.moments.change(x, false);
++        }
++        Ok(())
++    }
++
++    fn supports_retract_batch(&self) -> bool {
++        true
++    }
++
++    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        for x in as_float64_array(&values[0])?.iter().flatten() {
++            self.moments.change(x, true);
++        }
++        Ok(())
++    }
++
++    fn evaluate(&mut self) -> Result<ScalarValue> {
++        Ok(ScalarValue::Float64(self.moments.evaluate(
++            self.stats == StatsType::Sample,
++            matches!(self.output, Output::Stddev),
++        )))
++    }
++
++    fn size(&self) -> usize {
++        size_of_val(self) + self.moments.extra_bytes()
++    }
++
++    fn state(&mut self) -> Result<Vec<ScalarValue>> {
++        not_impl_err!("Sliding variance has no partial aggregation state")
++    }
++
++    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
++        not_impl_err!("Sliding variance cannot merge partial aggregates")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::variance::VarianceAccumulator;
++    use arrow::array::Float64Array;
++    use std::sync::Arc;
++
++    fn input(values: &[f64]) -> [ArrayRef; 1] {
++        [Arc::new(Float64Array::from(values.to_vec()))]
++    }
++
++    #[test]
++    fn identical_rounded_histories_need_different_answers() -> Result<()> {
++        for (values, answer) in
++            [([1e20, 1., 2., 3., 4.], 2.), ([1e20, 5., 5., 5., 5.], 0.)]
++        {
++            let mut state = make(StatsType::Population, Output::Variance);
++            state.update_batch(&input(&values))?;
++            state.update_batch(&input(&[5.]))?;
++            state.retract_batch(&input(&[1e20]))?;
++            assert_eq!(state.evaluate()?, ScalarValue::from(answer));
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn stddev_rounding_and_expiry() -> Result<()> {
++        let mut state = make(StatsType::Population, Output::Stddev);
++        state.update_batch(&input(&[4., 12., 12.]))?;
++        state.retract_batch(&input(&[4.]))?;
++        assert_eq!(state.evaluate()?, ScalarValue::from(0.));
++        state.retract_batch(&input(&[12., 12.]))?;
++        assert_eq!(state.evaluate()?, ScalarValue::Float64(None));
++        state.update_batch(&input(&[-1.]))?;
++        state.update_batch(&input(&[2.; 16]))?;
++        assert_eq!(state.evaluate()?, ScalarValue::from(12. / 17.));
++        for x in [1e200, 1e-200, f64::from_bits(1)] {
++            let mut s = make(StatsType::Population, Output::Stddev);
++            s.update_batch(&input(&[-x, x]))?;
++            assert_eq!(s.evaluate()?, ScalarValue::from(x));
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn promotion_and_memory() -> Result<()> {
++        let mut state = make(StatsType::Sample, Output::Variance);
++        let small = state.size();
++        state.update_batch(&input(&[3.; 4096]))?;
++        assert_eq!(state.size(), small);
++        state.update_batch(&input(&[f64::MAX]))?;
++        let large = state.size();
++        assert!(large > small);
++        state.update_batch(&input(&[f64::NAN, f64::INFINITY]))?;
++        assert_eq!(state.size(), large);
++        state.retract_batch(&input(&[3.; 4096]))?;
++        state.retract_batch(&input(&[f64::MAX]))?;
++        state.update_batch(&input(&[1., 2., 3., 4., 5.]))?;
++        state.retract_batch(&input(&[f64::NAN, f64::INFINITY]))?;
++        assert_eq!(state.evaluate()?, ScalarValue::from(2.5));
++        state.retract_batch(&input(&[1., 2., 3., 4., 5.]))?;
++        assert_eq!(state.size(), small);
++        let stock = VarianceAccumulator::try_new(StatsType::Sample)?.size();
++        println!("bytes per accumulator stock={stock} small={small} large={large}");
++        Ok(())
++    }
++
++    #[test]
++    fn outlier_does_not_pin_the_wide_state() -> Result<()> {
++        let mut s = make(StatsType::Population, Output::Variance);
++        let small = s.size();
++        s.update_batch(&input(&[1e20]))?;
++        s.update_batch(&input(&[-3.; 255]))?;
++        s.update_batch(&input(&[-1., -2., -3., -4., -5.]))?;
++        assert!(s.size() > small);
++        s.retract_batch(&input(&[1e20]))?;
++        s.retract_batch(&input(&[-3.; 255]))?;
++        assert_eq!(s.size(), small);
++        assert_eq!(s.evaluate()?, ScalarValue::from(2.));
++        s.update_batch(&input(&[-6.]))?;
++        s.retract_batch(&input(&[-1.]))?;
++        assert_eq!(s.evaluate()?, ScalarValue::from(2.));
++        Ok(())
++    }
++}
+diff --git a/datafusion/functions-aggregate/src/sliding_variance/bounds.rs b/datafusion/functions-aggregate/src/sliding_variance/bounds.rs
+new file mode 100644
+index 0000000..9d09973
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/sliding_variance/bounds.rs
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++//! Short circuit wide results only if an enclosing interval rounds to
++//! one binary64 value. No approximation enters the retained totals.
++//! A failed check leaves the exact evaluator untouched.
++
++use super::exact::Total;
++use super::moments::{finish, word_at};
++
++// Both endpoints include the boundary. Each magnitude is at most 2^62,
++// so two products and their difference fit comfortably in signed i128.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Bounds {
++    lo: i64,
++    hi: i64,
++    exp: i32,
++}
++
++impl<const N: usize> Total<N> {
++    // Performance hint only. All inputs are valid on the original path.
++    pub(super) fn wide(&self) -> bool {
++        match self {
++            Self::Small(t) => t.m.unsigned_abs() >= (1 << 62),
++            Self::Full(..) => true,
++        }
++    }
++
++    pub(super) fn bounds(&self) -> Bounds {
++        let exp = if N == 34 { -1074 } else { -2148 };
++        match self {
++            Self::Small(t) => Wide {
++                lo: t.m,
++                hi: t.m,
++                exp: exp + t.shift as i32,
++            }
++            .narrow(),
++            Self::Full(words, _) => Bounds::from_words(&words[..], exp),
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(super) struct Wide {
++    lo: i128,
++    hi: i128,
++    exp: i32,
++}
++
++impl Wide {
++    fn narrow(self) -> Bounds {
++        let bits = self.lo.unsigned_abs().max(self.hi.unsigned_abs());
++        let cut = (128 - bits.leading_zeros()).saturating_sub(62);
++        let lo = self.lo >> cut;
++        let hi = self.hi >> cut;
++        Bounds {
++            lo: lo as i64,
++            hi: (hi + i128::from(hi << cut != self.hi)) as i64,
++            exp: self.exp + cut as i32,
++        }
++    }
++
++    // Align the two products, rounding lower endpoints towards -infinity
++    // and upper endpoints towards +infinity. Shifts >=127 leave only sign.
++    pub(super) fn sub(self, rhs: Self) -> Bounds {
++        if rhs.lo == 0 && rhs.hi == 0 {
++            return self.narrow();
++        }
++        if self.lo == 0 && self.hi == 0 {
++            return Wide {
++                lo: -rhs.hi,
++                hi: -rhs.lo,
++                exp: rhs.exp,
++            }
++            .narrow();
++        }
++        let exp = self.exp.max(rhs.exp);
++        let a = (exp - self.exp).min(127);
++        let b = (exp - rhs.exp).min(127);
++        Wide {
++            lo: (self.lo >> a) + (-rhs.hi >> b),
++            hi: -(-self.hi >> a) - (rhs.lo >> b),
++            exp,
++        }
++        .narrow()
++    }
++}
++
++impl Bounds {
++    pub(super) fn from_words(words: &[u64], exp: i32) -> Self {
++        // Count significant bits relative to the sign extension.
++        // Arithmetic right shift gives a lower bound, even when
++        // the high digit came from a negative two's-complement sum.
++        let sign = (words[words.len() - 1] as i64 >> 63) as u64;
++        let top = words.iter().rposition(|x| *x != sign).map_or(0, |i| {
++            64 * i as i32 + 64 - (words[i] ^ sign).leading_zeros() as i32
++        });
++        let cut = (top - 62).max(0);
++        // The sum and product buffers have 13 and 27 spare sign bits.
++        debug_assert!(cut as usize + 64 <= words.len() * 64);
++        let lo = word_at(&words[..], cut) as i64;
++        Bounds {
++            lo,
++            hi: lo + i64::from(cut != 0),
++            exp: exp + cut,
++        }
++    }
++
++    pub(super) fn count(n: u64) -> Self {
++        Wide {
++            lo: i128::from(n),
++            hi: i128::from(n),
++            exp: 0,
++        }
++        .narrow()
++    }
++
++    pub(super) fn positive(self) -> bool {
++        self.lo > 0
++    }
++
++    pub(super) fn mul(self, other: Self) -> Wide {
++        let a = self.lo as i128;
++        let b = self.hi as i128;
++        let c = other.lo as i128;
++        let d = other.hi as i128;
++        let (p, q, r, s) = (a * c, a * d, b * c, b * d);
++        Wide {
++            lo: p.min(q).min(r).min(s),
++            hi: p.max(q).max(r).max(s),
++            exp: self.exp + other.exp,
++        }
++    }
++
++    pub(super) fn times(self, other: Self) -> Self {
++        self.mul(other).narrow()
++    }
++
++    pub(super) fn ratio(self, den: Self, root: bool) -> Option<f64> {
++        // A doubtful sign, a possible zero denominator, or an extreme
++        // exponent calls for the exact implementation.
++        if !den.positive() || (self.lo <= 0 && self.hi >= 0) {
++            return None;
++        }
++        let neg = self.hi < 0;
++        if neg && root {
++            return None;
++        }
++        let (lo, hi) = if neg {
++            (-self.hi, -self.lo)
++        } else {
++            (self.lo, self.hi)
++        };
++        let scale = self.exp - den.exp;
++        let endpoint = |n: i64, d: i64| {
++            let e = scale + (n as u64).ilog2() as i32 - (d as u64).ilog2() as i32;
++            if !(-1000..=1000).contains(&e) {
++                return None;
++            }
++            Some(finish(&[n as u64, 0], d as u128, e, scale, root))
++        };
++        let low = endpoint(lo, den.hi)?;
++        let high = endpoint(hi, den.lo)?;
++        (low.to_bits() == high.to_bits()).then_some(if neg { -low } else { low })
++    }
++
++    pub(super) fn negative(self) -> Option<bool> {
++        if self.lo > 0 {
++            Some(false)
++        } else if self.hi < 0 {
++            Some(true)
++        } else {
++            None
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use num_bigint::BigInt;
++
++    #[test]
++    fn certified_bounds_handle_both_sides_of_midpoints() {
++        let d = 1_i64 << 54;
++        let ratio =
++            |lo, hi, root| Bounds { lo, hi, exp: 0 }.ratio(Bounds::count(d as u64), root);
++        assert_eq!(ratio(d, d + 2, false), Some(1.));
++        assert_eq!(ratio(d, d + 3, false), None);
++        assert_eq!(ratio(d + 5, d + 6, false), None);
++        assert_eq!(
++            ratio(d + 6, d + 7, false),
++            Some(f64::from_bits(1f64.to_bits() + 2))
++        );
++        assert_eq!(ratio(-d - 2, -d, false), Some(-1.));
++        assert_eq!(ratio(-d - 3, -d, false), None);
++        // (1 + 2^-53)^2 is just above 1 + 2^-52.
++        assert_eq!(ratio(d, d + 4, true), Some(1.));
++        assert_eq!(ratio(d, d + 5, true), None);
++        assert_eq!(ratio(-1, 1, false), None);
++    }
++
++    #[test]
++    fn signed_products_and_exponent_gaps_stay_enclosed() {
++        let check = |r: Bounds, v: BigInt| {
++            assert!(BigInt::from(r.lo) << r.exp as u32 <= v);
++            assert!(v <= BigInt::from(r.hi) << r.exp as u32);
++        };
++        let from = |v: i128| {
++            Wide {
++                lo: v,
++                hi: v,
++                exp: 0,
++            }
++            .narrow()
++        };
++        for shift in [
++            0, 1, 61, 62, 63, 64, 65, 126, 127, 128, 129, 255, 2161, 4259,
++        ] {
++            for sign in [1_i64, -1] {
++                for delta in [-1_i64, 0, 1] {
++                    let x = (BigInt::from(sign) << shift as u32) + delta;
++                    let mut bytes = x.to_signed_bytes_le();
++                    bytes.resize(67 * 8, if x < BigInt::from(0) { 255 } else { 0 });
++                    let words: Vec<_> = bytes
++                        .chunks_exact(8)
++                        .map(|part| u64::from_le_bytes(part.try_into().unwrap()))
++                        .collect();
++                    let r = Bounds::from_words(&words, 0);
++                    check(r, x.clone());
++                    let y = from(-123);
++                    let z = from(17);
++                    let w = from(39);
++                    check(r.mul(y).sub(z.mul(w)), &x * (-123) - 17 * 39);
++                    check(z.mul(w).sub(r.mul(y)), 17 * 39 - &x * (-123));
++                }
++            }
++        }
++    }
++}
+diff --git a/datafusion/functions-aggregate/src/sliding_variance/exact.rs b/datafusion/functions-aggregate/src/sliding_variance/exact.rs
+new file mode 100644
+index 0000000..c46b583
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/sliding_variance/exact.rs
+@@ -0,0 +1,455 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++//! A finite binary64 value is an integer in units of 2^-1074. A product
++//! uses units of 2^-2148. Store the low zero bits as a shift whenever the
++//! remaining coefficient fits i128. Fall back to a fixed array on overflow.
++//! With at most u64::MAX inputs we need 2163 signed bits for sums and 4261
++//! for products. Big integers are only temporaries during evaluation.
++
++use super::moments::{adjust, finish, word_at};
++use num_bigint::{BigInt, BigUint, Sign};
++use num_traits::ToPrimitive;
++
++pub(super) type Sum = Total<34>;
++pub(super) type Products = Total<67>;
++
++#[derive(Debug, Clone, Copy, Default)]
++pub(super) struct Term {
++    pub(super) m: i128,
++    pub(super) shift: u32,
++}
++
++impl Term {
++    pub(super) fn finite(x: f64) -> Self {
++        debug_assert!(x.is_finite());
++        let bits = x.to_bits();
++        let exp = ((bits >> 52) & 2047) as u32;
++        let raw = (bits & ((1u64 << 52) - 1)) | (u64::from(exp != 0) << 52);
++        if raw == 0 {
++            return Self::default();
++        }
++        let trailing = raw.trailing_zeros();
++        let mag = i128::from(raw >> trailing);
++        Self {
++            m: if x.is_sign_negative() { -mag } else { mag },
++            shift: exp.saturating_sub(1) + trailing,
++        }
++    }
++
++    // Only original inputs are multiplied. 53 + 53 bits always fit.
++    pub(super) fn product(self, rhs: Self) -> Self {
++        Self {
++            m: self.m * rhs.m,
++            shift: self.shift + rhs.shift,
++        }
++    }
++
++    // n * sum(x*y) - sum(x)*sum(y) in units of 2^-2148. Any overflow
++    // sends the caller back to the full representation.
++    #[inline]
++    pub(super) fn centered(self, n: u64, x: Self, y: Self) -> Option<Exact> {
++        let sx = x.shift + y.shift;
++        let common = self.shift.min(sx);
++        if let Some(left) = self
++            .m
++            .checked_mul(i128::from(n))
++            .and_then(|v| shift_exact(v, self.shift - common))
++            && let Some(right) =
++                x.m.checked_mul(y.m)
++                    .and_then(|v| shift_exact(v, sx - common))
++            && let Some(diff) = left.checked_sub(right)
++        {
++            return Some(Exact::Small(diff, common as i32 - 2148));
++        }
++        // The uncentered products can overflow i128 even when their
++        // difference fits. Widen only these temporaries.
++        use arrow::datatypes::i256;
++        let product = |a: i128, b: i128, shift: u32| {
++            let d = u8::try_from(shift).ok()?;
++            // A signed 128 by 128 multiplication always fits i256.
++            let value = i256::from_i128(a).wrapping_mul(i256::from_i128(b));
++            let aligned = value << d;
++            (aligned >> d == value).then_some(aligned)
++        };
++        let left = product(self.m, i128::from(n), self.shift - common)?;
++        let right = product(x.m, y.m, sx - common)?;
++        Some(Exact::Small(
++            left.checked_sub(right)?.to_i128()?,
++            common as i32 - 2148,
++        ))
++    }
++}
++
++fn shift_exact(x: i128, b: u32) -> Option<i128> {
++    if b == 0 {
++        return Some(x);
++    }
++    let y = x.checked_shl(b)?;
++    (y >> b == x).then_some(y)
++}
++
++#[derive(Debug)]
++pub(super) enum Total<const N: usize> {
++    Small(Term),
++    Full(Box<[u64; N]>, u8),
++}
++impl<const N: usize> Default for Total<N> {
++    fn default() -> Self {
++        Self::Small(Term::default())
++    }
++}
++
++impl<const N: usize> Total<N> {
++    pub(super) fn extra_bytes(&self) -> usize {
++        if matches!(self, Self::Full(..)) {
++            size_of::<[u64; N]>()
++        } else {
++            0
++        }
++    }
++
++    #[inline]
++    pub(super) fn change(&mut self, mut delta: Term, remove: bool) {
++        if delta.m == 0 && (!remove || matches!(self, Self::Small(_))) {
++            return;
++        }
++        if remove {
++            delta.m = -delta.m;
++        }
++        let put = |digits: &mut [u64], t: Term| {
++            adjust(digits, t.m.unsigned_abs(), t.shift as usize, t.m < 0);
++        };
++        match self {
++            Self::Small(old) => {
++                if old.m == 0 {
++                    *old = delta;
++                    return;
++                }
++                let shift = old.shift.min(delta.shift);
++                if let Some(a) = shift_exact(old.m, old.shift - shift)
++                    && let Some(b) = shift_exact(delta.m, delta.shift - shift)
++                    && let Some(m) = a.checked_add(b)
++                {
++                    let zeros = if remove && m != 0 {
++                        m.trailing_zeros()
++                    } else {
++                        0
++                    };
++                    *old = Term {
++                        m: m >> zeros,
++                        shift: shift + zeros,
++                    };
++                    return;
++                }
++                let mut digits = Box::new([0; N]);
++                put(&mut digits[..], *old);
++                put(&mut digits[..], delta);
++                *self = Self::Full(digits, 0);
++            }
++            Self::Full(digits, retired) => {
++                // A stream of zeros must still allow old storage to shrink.
++                if delta.m != 0 {
++                    put(&mut digits[..], delta);
++                }
++                if remove {
++                    *retired = retired.wrapping_add(1);
++                    if *retired == 0
++                        && let Some(t) = Self::compact(digits)
++                    {
++                        *self = Self::Small(t);
++                    }
++                }
++            }
++        }
++    }
++
++    fn compact(a: &[u64; N]) -> Option<Term> {
++        let Some(i) = a.iter().position(|w| *w != 0) else {
++            return Some(Term::default());
++        };
++        let shift = (i as u32 * 64 + a[i].trailing_zeros()).min(N as u32 * 64 - 128);
++        let lo = word_at(a, shift as i32);
++        let hi = word_at(a, shift as i32 + 64);
++        let sign = if hi >> 63 == 0 { 0 } else { u64::MAX };
++        let end = shift + 128;
++        let tail = &a[(end / 64) as usize..];
++        if !tail.is_empty()
++            && ((tail[0] ^ sign) >> (end % 64) != 0
++                || tail[1..].iter().any(|v| *v != sign))
++        {
++            return None;
++        }
++        Some(Term {
++            m: ((hi as i128) << 64) | i128::from(lo),
++            shift,
++        })
++    }
++
++    pub(super) fn value(&self) -> Exact {
++        let scale = if N == 34 { -1074 } else { -2148 };
++        let small = |t: Term| Exact::Small(t.m, scale + t.shift as i32);
++        match self {
++            Self::Small(t) => small(*t),
++            Self::Full(a, _) => {
++                if let Some(t) = Self::compact(a) {
++                    return small(t);
++                }
++                let first = a.iter().position(|w| *w != 0).unwrap_or(0);
++                let sign = if a[N - 1] >> 63 != 0 { u64::MAX } else { 0 };
++                let last = a
++                    .iter()
++                    .rposition(|w| *w != sign)
++                    .map_or(N, |i| (i + 2).min(N));
++                let mut bytes = [0_u8; 67 * 8];
++                for (dst, word) in bytes.chunks_exact_mut(8).zip(&a[first..last]) {
++                    dst.copy_from_slice(&word.to_le_bytes());
++                }
++                Exact::Big(
++                    BigInt::from_signed_bytes_le(&bytes[..8 * (last - first)]),
++                    scale + 64 * first as i32,
++                )
++            }
++        }
++    }
++}
++
++// A signed coefficient times a power of two. Avoid constructing a large
++// integer for common inputs. A wide result is kept exact through ratios.
++pub(super) enum Exact {
++    Small(i128, i32),
++    Big(BigInt, i32),
++}
++impl Exact {
++    pub(super) fn count(n: u64) -> Self {
++        Self::Small(n as i128, 0)
++    }
++    pub(super) fn zero(&self) -> bool {
++        match self {
++            Self::Small(x, _) => *x == 0,
++            Self::Big(x, _) => x.sign() == Sign::NoSign,
++        }
++    }
++    pub(super) fn negative(&self) -> bool {
++        match self {
++            Self::Small(x, _) => *x < 0,
++            Self::Big(x, _) => x.sign() == Sign::Minus,
++        }
++    }
++    fn exponent(&self) -> i32 {
++        match self {
++            Self::Small(_, e) | Self::Big(_, e) => *e,
++        }
++    }
++    fn big(&self) -> BigInt {
++        match self {
++            Self::Small(x, _) => BigInt::from(*x),
++            Self::Big(x, _) => x.clone(),
++        }
++    }
++    pub(super) fn mul(&self, b: &Self) -> Self {
++        let e = self.exponent() + b.exponent();
++        if let (Self::Small(x, _), Self::Small(y, _)) = (self, b)
++            && let Some(z) = x.checked_mul(*y)
++        {
++            return Self::Small(z, e);
++        }
++        Self::Big(self.big() * b.big(), e)
++    }
++    /// Leading 64 bits m and exponent e, with m * 2^e <= |self| < (m + 1) * 2^e.
++    /// The top bit of m is set. The value must not be zero.
++    fn top(&self) -> (u64, i32) {
++        let pick = |hi: u128, lo: u128, e: i32| {
++            let (x, e) = if hi == 0 {
++                (lo, e)
++            } else {
++                let z = hi.leading_zeros();
++                (
++                    if z == 0 {
++                        hi
++                    } else {
++                        hi << z | lo >> (128 - z)
++                    },
++                    e + 128 - z as i32,
++                )
++            };
++            let z = x.leading_zeros();
++            (((x << z) >> 64) as u64, e + 64 - z as i32)
++        };
++        match self {
++            Self::Small(x, e) => pick(0, x.unsigned_abs(), *e),
++            Self::Big(x, e) => {
++                let mut words = x.iter_u64_digits();
++                let n = words.len() as i32;
++                let hi = words.next_back().unwrap_or(0);
++                let lo = words.next_back().unwrap_or(0);
++                pick(0, u128::from(hi) << 64 | u128::from(lo), e + 64 * (n - 2))
++            }
++        }
++    }
++
++    /// self^2 / (a * b), or its square root. Correct rounding is monotonic, so if
++    /// a lower and an upper bound round alike, that is the rounded exact value.
++    pub(super) fn square_ratio(&self, a: &Self, b: &Self, root: bool) -> f64 {
++        if self.zero() {
++            return 0.0;
++        }
++        // Small inputs need one exact division and no bounds.
++        if let (Self::Small(x, ex), Self::Small(y, ey), Self::Small(z, ez)) = (self, a, b)
++            && let Some(xx) = x.checked_mul(*x)
++            && let Some(yz) = y.checked_mul(*z)
++        {
++            return Self::Small(xx, 2 * ex).ratio(&Self::Small(yz, ey + ez), root);
++        }
++        let ((c, ec), (a1, ea), (b1, eb)) = (self.top(), a.top(), b.top());
++        let (c, a1, b1) = (u128::from(c), u128::from(a1), u128::from(b1));
++        let scale = 2 * ec - ea - eb - 64;
++        if let Some(above) = (c + 1).checked_mul(c + 1)
++            && let Some(d) = (a1 + 1).checked_mul(b1 + 1)
++        {
++            let low = bounded(c * c, ((d - 1) >> 64) + 1, scale, root);
++            if let Some(low) = low
++                && Some(low) == bounded(above, (a1 * b1) >> 64, scale, root)
++            {
++                return low;
++            }
++        }
++        self.mul(self).ratio(&a.mul(b), root)
++    }
++
++    pub(super) fn sub(self, rhs: Self) -> Self {
++        let e = self.exponent().min(rhs.exponent());
++        let l = (self.exponent() - e) as u32;
++        let r = (rhs.exponent() - e) as u32;
++        if let (Self::Small(x, _), Self::Small(y, _)) = (&self, &rhs)
++            && let Some(a) = shift_exact(*x, l)
++            && let Some(b) = shift_exact(*y, r)
++            && let Some(c) = a.checked_sub(b)
++        {
++            return Self::Small(c, e);
++        }
++        Self::Big((self.big() << l) - (rhs.big() << r), e)
++    }
++
++    pub(super) fn ratio(&self, den: &Self, root: bool) -> f64 {
++        debug_assert!(!den.zero() && !den.negative());
++        if self.zero() {
++            return 0.0;
++        }
++        let scale = self.exponent() - den.exponent();
++        let result = if let (Self::Small(a, _), Self::Small(b, _)) = (self, den) {
++            let m = a.unsigned_abs();
++            let d = *b as u128;
++            let e = m.ilog2() as i32 - d.ilog2() as i32 + scale;
++            finish(&[m as u64, (m >> 64) as u64], d, e, scale, root)
++        } else {
++            wide_ratio(
++                self.big().into_parts().1,
++                den.big().into_parts().1,
++                scale,
++                root,
++            )
++        };
++        if self.negative() { -result } else { result }
++    }
++}
++
++// finish() scales a root by two normal powers of two. Leave results far outside
++// binary64 to the exact path.
++fn bounded(m: u128, d: u128, scale: i32, root: bool) -> Option<f64> {
++    let e = m.ilog2() as i32 - d.ilog2() as i32 + scale;
++    (e.abs() < 3000).then(|| finish(&[m as u64, (m >> 64) as u64], d, e, scale, root))
++}
++
++// Choose a binary64 quantum and compare the exact ratio to the midpoint.
++// For a root compare squares instead, even if the variance over/underflows.
++fn wide_ratio(mut a: BigUint, mut b: BigUint, scale: i32, root: bool) -> f64 {
++    let diff = a.bits() as i32 - b.bits() as i32;
++    let lower = if diff >= 0 {
++        a < (&b << diff as u32)
++    } else {
++        (&a << (-diff) as u32) < b
++    };
++    let mut e = scale + diff - i32::from(lower);
++    if root {
++        e = e.div_euclid(2);
++    }
++    if e > 1023 {
++        return f64::INFINITY;
++    }
++    if e < -1075 {
++        return 0.;
++    }
++    let unit = (e - 52).max(-1074);
++    let shift = scale - if root { 2 * unit } else { unit };
++    if shift >= 0 {
++        a <<= shift as u32;
++    } else {
++        b <<= (-shift) as u32;
++    }
++    let quotient = &a / &b;
++    let (q, comparison) = if root {
++        let q = quotient.sqrt().to_u64().expect("53 bit significand");
++        (q, (a << 2_u32).cmp(&(b * u128::from(2 * q + 1).pow(2))))
++    } else {
++        let q = quotient.to_u64().expect("53 bit significand");
++        (q, (a << 1_u32).cmp(&(b * (2 * q + 1))))
++    };
++    let up = comparison.is_gt() || comparison.is_eq() && q & 1 != 0;
++    f64::from_bits((((unit + 1074) as u64) << 52) + q + u64::from(up))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn expired_fine_unit_is_dropped() {
++        for fine in [2f64.powi(-20), 2f64.powi(-40), 2f64.powi(-60), 1e-12] {
++            let mut total = Sum::default();
++            for x in [fine, 3., 5.] {
++                total.change(Term::finite(x), false);
++            }
++            total.change(Term::finite(fine), true);
++            let Total::Small(actual) = total else {
++                panic!("{fine} should fit the compact form")
++            };
++            let expected = Term::finite(8.);
++            assert_eq!((actual.m, actual.shift), (expected.m, expected.shift));
++        }
++    }
++
++    #[test]
++    fn large_products_can_have_a_compact_difference() {
++        let n = 8192_i128;
++        let v = (1_i128 << 52) + 1;
++        let sum = Term {
++            m: n * v,
++            shift: 1050,
++        };
++        let squares = Term {
++            m: n * v * v + 2,
++            shift: 2100,
++        };
++        // n values of v, except for a pair at v-1 and v+1.
++        assert!(sum.m.checked_mul(sum.m).is_none());
++        assert!(matches!(
++            squares.centered(n as u64, sum, sum),
++            Some(Exact::Small(16384, -48))
++        ));
++    }
++
++    #[test]
++    fn wide_ratio_ties_to_even() {
++        let one = BigUint::from(1_u32);
++        for (odd, even) in [
++            ((1_u64 << 53) + 1, 1_u64 << 53),
++            ((1 << 53) + 3, (1 << 53) + 4),
++        ] {
++            let a = BigUint::from(odd);
++            assert_eq!(wide_ratio(a.clone(), one.clone(), 0, false), even as f64);
++            assert_eq!(wide_ratio(&a * &a, one.clone(), 0, true), even as f64);
++        }
++    }
++}
+diff --git a/datafusion/functions-aggregate/src/sliding_variance/moments.rs b/datafusion/functions-aggregate/src/sliding_variance/moments.rs
+new file mode 100644
+index 0000000..9d1033f
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/sliding_variance/moments.rs
+@@ -0,0 +1,525 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++//! Exact, reversible first and second moments of binary64 inputs.
++//!
++//! Write each finite input as z * 2^-1074. |z| < 2^2098. For a u64 row
++//! count, sum(z) fits in 2163 signed bits, sum(z²) in 4260 unsigned bits,
++//! and n*sum(z²) - sum(z)² in 4324 unsigned bits. These bounds include
++//! the temporary rows DataFusion adds before it retracts an old frame.
++#[derive(Debug)]
++pub(super) struct Moments {
++    n: u64,
++    special: u64,
++    sum: [u64; 34], // two's complement
++    squares: [u64; 67],
++}
++
++impl Moments {
++    pub(super) fn new() -> Self {
++        Self {
++            n: 0,
++            special: 0,
++            sum: [0; 34],
++            squares: [0; 67],
++        }
++    }
++
++    // The window supplies the same non-null value once on entry and once on exit.
++    #[inline]
++    pub(super) fn change(&mut self, x: f64, remove: bool) {
++        self.n = if remove { self.n - 1 } else { self.n + 1 };
++        let bits = x.to_bits();
++        let exponent = ((bits >> 52) & 2047) as usize;
++        if exponent == 2047 {
++            self.special = if remove {
++                self.special - 1
++            } else {
++                self.special + 1
++            };
++            return;
++        }
++        let m = ((bits & ((1u64 << 52) - 1)) | (u64::from(exponent != 0) << 52)) as u128;
++        if m == 0 {
++            return;
++        }
++        let shift = exponent.saturating_sub(1);
++        adjust(&mut self.sum, m, shift, remove ^ x.is_sign_negative());
++        adjust(&mut self.squares, m * m, 2 * shift, remove);
++    }
++
++    pub(super) fn evaluate(&self, sample: bool, stddev: bool) -> Option<f64> {
++        if self.n <= u64::from(sample) {
++            return None;
++        }
++        if self.n == 1 {
++            return Some(0.0);
++        }
++        if self.special != 0 {
++            return Some(f64::NAN);
++        }
++        // A second square root and midpoint check costs more than evaluating
++        // the full variance here. Leave direct standard deviation alone.
++        if !stddev && let Some(answer) = self.bounded_variance(sample) {
++            return Some(answer);
++        }
++        self.full_result(sample, stddev)
++    }
++    fn bounded_variance(&self, sample: bool) -> Option<f64> {
++        use super::bounds::Bounds;
++        let n = Bounds::count(self.n);
++        let sum = Bounds::from_words(&self.sum, -1074);
++        let sq = Bounds::from_words(&self.squares, -2148);
++        let num = n.mul(sq).sub(sum.mul(sum));
++        if !num.positive() {
++            return None;
++        }
++        num.ratio(n.times(Bounds::count(self.n - u64::from(sample))), false)
++    }
++    fn full_result(&self, sample: bool, stddev: bool) -> Option<f64> {
++        let n = self.n as u128;
++        let divisor = n * (n - u128::from(sample));
++        let mut result = [0u64; 68];
++        let mut carry = 0;
++        for (out, &word) in result.iter_mut().zip(&self.squares) {
++            let p = word as u128 * n + carry;
++            *out = p as u64;
++            carry = p >> 64;
++        }
++        result[67] = carry as u64;
++        let mut mag = self.sum;
++        if mag[33] >> 63 != 0 {
++            let mut c = true;
++            for word in &mut mag {
++                (*word, c) = (!*word).overflowing_add(u64::from(c));
++            }
++        }
++        if let Some(first) = mag.iter().position(|&x| x != 0) {
++            let last = mag.iter().rposition(|&x| x != 0).unwrap_or(first);
++            let digits = &mag[first..=last];
++            for (i, &a) in digits.iter().enumerate() {
++                if a == 0 {
++                    continue;
++                }
++                let dest = &mut result[2 * first + i..];
++                let mut borrow = 0u128;
++                for (word, &b) in dest.iter_mut().zip(digits) {
++                    let p = (a as u128) * (b as u128) + borrow;
++                    let (diff, underflow) = word.overflowing_sub(p as u64);
++                    *word = diff;
++                    borrow = (p >> 64) + u128::from(underflow);
++                }
++                for word in &mut dest[digits.len()..] {
++                    if borrow == 0 {
++                        break;
++                    }
++                    let (diff, underflow) = word.overflowing_sub(borrow as u64);
++                    *word = diff;
++                    borrow = u128::from(underflow);
++                }
++                debug_assert_eq!(borrow, 0);
++            }
++        }
++        let Some(i) = result.iter().rposition(|&w| w != 0) else {
++            return Some(0.0);
++        };
++        let e = i as i32 * 64 + result[i].ilog2() as i32 - divisor.ilog2() as i32 - 2148;
++        Some(finish(&result, divisor, e, -2148, stddev))
++    }
++}
++
++pub(super) fn finish(
++    result: &[u64],
++    divisor: u128,
++    e: i32,
++    scale: i32,
++    stddev: bool,
++) -> f64 {
++    let k = if stddev { e.div_euclid(2) } else { 0 };
++    let v = rounded(result, divisor, e - 2 * k, scale - 2 * k);
++    if !stddev {
++        return v;
++    }
++    let pow2 = |p: i32| {
++        debug_assert!((-1022..=1023).contains(&p));
++        f64::from_bits(((1023 + p) as u64) << 52)
++    };
++    correct_stddev(
++        result,
++        divisor,
++        scale,
++        v.sqrt() * pow2(k / 2) * pow2(k - k / 2),
++    )
++}
++
++// Shift and add/subtract one significand or its exact square. A carry out
++// of the signed array is intentionally discarded (two's complement).
++#[inline]
++pub(super) fn adjust(words: &mut [u64], v: u128, shift: usize, sub: bool) {
++    let off = shift % 64;
++    let lo = v << off;
++    let hi = (v >> 64) >> (64 - off);
++    let parts = [lo as u64, (lo >> 64) as u64, hi as u64];
++    let mut carry = false;
++    for (i, w) in words[shift / 64..].iter_mut().enumerate() {
++        if i >= 3 && !carry {
++            break;
++        }
++        let digit = parts.get(i).copied().unwrap_or_default();
++        (*w, carry) = if sub {
++            w.borrowing_sub(digit, carry)
++        } else {
++            w.carrying_add(digit, carry)
++        };
++    }
++}
++
++pub(super) fn word_at(a: &[u64], start: i32) -> u64 {
++    let i = start.div_euclid(64);
++    let b = start.rem_euclid(64);
++    let read = |i: i32| a.get(i as usize).copied().unwrap_or_default();
++    if b == 0 {
++        read(i)
++    } else {
++        (read(i) >> b) | (read(i + 1) << (64 - b))
++    }
++}
++
++// e is either the true binary exponent or one greater. Extract enough
++// high bits for the significand and a guard bit in either case.
++fn rounded(a: &[u64], d: u128, e: i32, scale: i32) -> f64 {
++    if e < -1075 {
++        return 0.0;
++    }
++    if e > 1024 {
++        return f64::INFINITY;
++    }
++    let cut = (e - 54).max(-1075) - scale;
++    let lo = word_at(a, cut);
++    let mid = word_at(a, cut + 64);
++    let (q, rem) = if d <= u64::MAX as u128 {
++        let z = (mid as u128) << 64 | lo as u128;
++        ((z / d) as u64, z % d)
++    } else {
++        // n above 2^32. The top two words are smaller than d.
++        let mut r = (word_at(a, cut + 128) as u128) << 64 | mid as u128;
++        let mut q = 0u64;
++        for bit in (0..64).rev() {
++            let carry = r >> 127 != 0;
++            r = (r << 1) | u128::from((lo >> bit) & 1);
++            if carry || r >= d {
++                r = r.wrapping_sub(d);
++                q |= 1 << bit;
++            }
++        }
++        (q, r)
++    };
++    let drop = if q >= (1 << 54) { 2 } else { 1 };
++    let mantissa = q >> drop;
++    let half = 1u64 << (drop - 1);
++    let discarded = q & (2 * half - 1);
++    let below = || {
++        if cut <= 0 {
++            return false;
++        }
++        let idx = cut as usize / 64;
++        (a[idx] & ((1u64 << (cut % 64)) - 1) != 0) || a[..idx].iter().any(|&x| x != 0)
++    };
++    let up = discarded > half
++        || (discarded == half && (mantissa & 1 != 0 || rem != 0 || below()));
++    let exponent = cut + drop + scale + 1074;
++    let bits = ((exponent as u64) << 52) + mantissa + u64::from(up);
++    f64::from_bits(bits.min(f64::INFINITY.to_bits()))
++}
++
++// Many frames fit in two native integers when measured in a common power
++// of two. Widen when the available bits run out. Even if a
++// later row has a much finer scale, conversion needs no access to old rows.
++#[derive(Debug)]
++pub(super) enum Adaptive {
++    Small {
++        n: u64,
++        shift: u32,
++        sum: i128,
++        squares: u128,
++    },
++    Large(Box<Moments>, u8),
++}
++
++impl Adaptive {
++    pub(super) fn new() -> Self {
++        Self::Small {
++            n: 0,
++            shift: 0,
++            sum: 0,
++            squares: 0,
++        }
++    }
++
++    // Losslessly shrink after an outlier expires. Find a unit that divides
++    // the sum and whose square divides the second moment. The individual
++    // rows may have finer units, handled by change() on their way out.
++    fn compact(w: &Moments) -> Option<Self> {
++        if w.special != 0 {
++            return None;
++        }
++        fn trailing(words: &[u64]) -> u32 {
++            words
++                .iter()
++                .enumerate()
++                .find(|(_, x)| **x != 0)
++                .map_or(u32::MAX, |(i, x)| i as u32 * 64 + x.trailing_zeros())
++        }
++        // Keep the signed read within the sign-extended 2176-bit array.
++        let shift = trailing(&w.sum).min(trailing(&w.squares) / 2).min(2048);
++        let end = 2 * shift + 128;
++        let tail = &w.squares[(end / 64) as usize..];
++        if tail[0] >> (end % 64) != 0 || tail[1..].iter().any(|&x| x != 0) {
++            return None;
++        }
++        // The second moment now fits in 128 bits, hence the signed sum
++        // fits by the same bound as in change().
++        let pair = |words: &[u64], at: u32| {
++            u128::from(word_at(words, at as i32))
++                | (u128::from(word_at(words, at as i32 + 64)) << 64)
++        };
++        Some(Self::Small {
++            n: w.n,
++            shift,
++            sum: pair(&w.sum, shift) as i128,
++            squares: pair(&w.squares, 2 * shift),
++        })
++    }
++
++    pub(super) fn extra_bytes(&self) -> usize {
++        if matches!(self, Self::Large(..)) {
++            size_of::<Moments>()
++        } else {
++            0
++        }
++    }
++    #[inline]
++    pub(super) fn change(&mut self, x: f64, remove: bool) {
++        if remove {
++            let count = match self {
++                Self::Small { n, .. } => *n,
++                Self::Large(w, _) => w.n,
++            };
++            if count <= 1 {
++                *self = Self::new();
++                return;
++            }
++        }
++        let Self::Small {
++            n,
++            shift,
++            sum,
++            squares,
++        } = self
++        else {
++            if let Self::Large(w, retractions) = self {
++                w.change(x, remove);
++                if w.n == 0 {
++                    *self = Self::new();
++                } else if remove {
++                    // Avoid scanning after every slide and allocation churn on
++                    // inputs near the boundary. Only the timing depends on this
++                    // interval. Both representations store the same moments.
++                    *retractions = retractions.wrapping_add(1);
++                    if *retractions == 0
++                        && let Some(small) = Self::compact(w)
++                    {
++                        *self = small;
++                    }
++                }
++            }
++            return;
++        };
++        let bits = x.to_bits();
++        let exp = ((bits >> 52) & 2047) as u32;
++        let m = (bits & ((1u64 << 52) - 1)) | (u64::from(exp != 0) << 52);
++        if m == 0 {
++            *n = if remove { *n - 1 } else { *n + 1 };
++            return;
++        }
++        let zeros = m.trailing_zeros();
++        let lsb = exp.saturating_sub(1) + zeros;
++        let next = if *squares == 0 { lsb } else { lsb.min(*shift) };
++        let left = if *squares == 0 {
++            0
++        } else {
++            shift.saturating_sub(next)
++        };
++        let dx = lsb - next;
++        if exp != 2047
++            && dx <= m.leading_zeros() + zeros
++            && 2 * left < 128
++            && 2 * left <= squares.leading_zeros()
++        {
++            let mag = ((m >> zeros) << dx) as u128;
++            let scaled = *squares << (2 * left);
++            let square = mag * mag;
++            if let Some(q) = if remove {
++                scaled.checked_sub(square)
++            } else {
++                scaled.checked_add(square)
++            } {
++                // By Cauchy-Schwarz |sum| <= sqrt(n * squares) < 2^96.
++                let delta = mag as i128;
++                *sum = (*sum << left)
++                    + if x.is_sign_negative() ^ remove {
++                        -delta
++                    } else {
++                        delta
++                    };
++                *squares = q;
++                *shift = next;
++                *n = if remove { *n - 1 } else { *n + 1 };
++                return;
++            }
++        }
++        let mut w = Box::new(Moments::new());
++        w.n = *n;
++        adjust(&mut w.sum, sum.unsigned_abs(), *shift as usize, *sum < 0);
++        adjust(&mut w.squares, *squares, 2 * *shift as usize, false);
++        w.change(x, remove);
++        *self = Self::Large(w, 0);
++    }
++
++    pub(super) fn evaluate(&self, sample: bool, stddev: bool) -> Option<f64> {
++        let (n, shift, sum, squares) = match self {
++            Self::Large(w, _) => return w.evaluate(sample, stddev),
++            Self::Small {
++                n,
++                shift,
++                sum,
++                squares,
++            } => (*n as u128, *shift as i32, sum.unsigned_abs(), *squares),
++        };
++        if n <= u128::from(sample) {
++            return None;
++        }
++        if n == 1 || squares == 0 {
++            return Some(0.0);
++        }
++        let divisor = n * (n - u128::from(sample));
++        // n*squares and sum^2 fit in 192 bits. Split each into a low word
++        // and an upper pair so cancellation takes place before rounding.
++        let p = n * (squares as u64 as u128);
++        let a = sum as u64 as u128;
++        let b = sum >> 64;
++        let (lo, borrow) = (p as u64).overflowing_sub((a * a) as u64);
++        let hi = n * (squares >> 64) + (p >> 64)
++            - ((b * b << 64) + 2 * a * b + (a * a >> 64) + u128::from(borrow));
++        if hi == 0 && lo == 0 {
++            return Some(0.0);
++        }
++        let scale = 2 * shift - 2148;
++        let e = (if hi == 0 { lo.ilog2() } else { 64 + hi.ilog2() }) as i32
++            - divisor.ilog2() as i32
++            + scale;
++        Some(finish(
++            &[lo, hi as u64, (hi >> 64) as u64],
++            divisor,
++            e,
++            scale,
++            stddev,
++        ))
++    }
++}
++
++// Correct the double rounding of sqrt(round(variance)). Here the exact variance
++// is a * 2^scale / d, with a little-endian, and approx is at most one float
++// away from the correctly rounded root, including zero and positive infinity.
++fn correct_stddev(a: &[u64], d: u128, scale: i32, approx: f64) -> f64 {
++    use std::cmp::Ordering;
++    debug_assert!(approx >= 0.0 && d != 0);
++    let Some(i) = a.iter().rposition(|&w| w != 0) else {
++        return 0.0;
++    };
++    let top = i as i32 * 64 + a[i].ilog2() as i32;
++    let rounds_above = |lower: u64| {
++        // The midpoint between lower and its successor is (2*m+1) times
++        // half the spacing at lower. For MAX the virtual successor is 2^1024.
++        let exponent = (lower >> 52) as i32;
++        let m = (lower & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
++        let shift = 2 * (exponent.max(1) - 1076) - scale;
++        // Compare a with d * (2*m+1)^2 * 2^shift. The unshifted product
++        // fits in 128+108 bits, and negative shifts are allowed.
++        if top < shift {
++            return false;
++        }
++        if top >= shift + 256 {
++            return true;
++        }
++        let square = u128::from(2 * m + 1).pow(2);
++        let mut rhs = [0u64; 4];
++        for (i, x) in [square as u64, (square >> 64) as u64]
++            .into_iter()
++            .enumerate()
++        {
++            let mut carry = 0;
++            for (j, y) in [d as u64, (d >> 64) as u64].into_iter().enumerate() {
++                let v = u128::from(x) * u128::from(y) + u128::from(rhs[i + j]) + carry;
++                rhs[i + j] = v as u64;
++                carry = v >> 64;
++            }
++            rhs[i + 2] = carry as u64;
++        }
++        for (i, word) in rhs.iter().enumerate().rev() {
++            match word_at(a, shift + i as i32 * 64).cmp(word) {
++                Ordering::Greater => return true,
++                Ordering::Less => return false,
++                Ordering::Equal => {}
++            }
++        }
++        // A nonzero omitted low bit is above the midpoint. Exact ties go even.
++        let low = shift.max(0) as usize;
++        lower & 1 != 0
++            || a[low / 64] & ((1u64 << (low % 64)) - 1) != 0
++            || a[..low / 64].iter().any(|&x| x != 0)
++    };
++    let bits = approx.to_bits();
++    if bits > 0 && !rounds_above(bits - 1) {
++        f64::from_bits(bits - 1)
++    } else if bits < f64::INFINITY.to_bits() && rounds_above(bits) {
++        f64::from_bits(bits + 1)
++    } else {
++        approx
++    }
++}
++
++#[cfg(test)]
++mod bounds_tests {
++    use super::Moments;
++    #[test]
++    fn bounded_variance_matches_full_including_cancellation() {
++        for offset in [0., 1e12] {
++            let mut s = Moments::new();
++            let mut accepted = 0;
++            let input = |i: usize| offset + (((i * 73 + 11) % 811) as f64 - 405.) / 100.;
++            for i in 0..4096 {
++                s.change(input(i), false);
++                if i >= 512 {
++                    s.change(input(i - 512), true);
++                }
++                if i == 0 {
++                    continue;
++                }
++                for sample in [false, true] {
++                    if let Some(value) = s.bounded_variance(sample) {
++                        assert_eq!(Some(value), s.full_result(sample, false));
++                        accepted += 1;
++                    }
++                }
++            }
++            if offset == 0. {
++                assert!(accepted > 8000);
++            } else {
++                assert_eq!(accepted, 0);
++            }
++            println!("certified variance offset={offset} {accepted}/8190");
++        }
++    }
++}
+diff --git a/datafusion/functions-aggregate/src/sliding_variance/rounding_tests.rs b/datafusion/functions-aggregate/src/sliding_variance/rounding_tests.rs
+new file mode 100644
+index 0000000..9ebd662
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/sliding_variance/rounding_tests.rs
+@@ -0,0 +1,253 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++//! Rounding, NULL pairing and routing of the sliding accumulators. Expected
++//! values were computed separately with exact integer arithmetic.
++
++use super::stats::{PairKind, for_pair, for_sum};
++use super::*;
++use arrow::array::Float64Array;
++use arrow::datatypes::{DataType, Field, Schema};
++use datafusion_expr::AggregateUDF;
++use datafusion_expr::function::AccumulatorArgs;
++use datafusion_physical_expr::expressions::col;
++use std::sync::Arc;
++
++fn arr(v: &[Option<f64>]) -> ArrayRef {
++    Arc::new(Float64Array::from(v.to_vec()))
++}
++fn some(v: &[f64]) -> ArrayRef {
++    arr(&v.iter().copied().map(Some).collect::<Vec<_>>())
++}
++fn eval(mut a: Box<dyn Accumulator>, cols: &[ArrayRef]) -> Result<Option<f64>> {
++    a.update_batch(cols)?;
++    match a.evaluate()? {
++        ScalarValue::Float64(v) => Ok(v),
++        other => panic!("{other:?}"),
++    }
++}
++
++#[test]
++fn rounds_up_above_half() -> Result<()> {
++    assert_eq!(
++        eval(for_sum(true), &[some(&[1., 0., 0., 0., 0.])])?,
++        Some(0.2)
++    );
++    // 13 / 5 has both guard bits set
++    assert_eq!(
++        eval(for_sum(true), &[some(&[13., 0., 0., 0., 0.])])?,
++        Some(2.6)
++    );
++    Ok(())
++}
++#[test]
++fn low_bits_break_a_tie() -> Result<()> {
++    let x = some(&[1., 2f64.powi(-53), 2f64.powi(-100)]);
++    assert_eq!(eval(for_sum(false), &[x])?, Some(1.0000000000000002));
++    Ok(())
++}
++#[test]
++fn division_remainder_breaks_a_tie() -> Result<()> {
++    let x = some(&[4069745505916865., 7701565737657021., 1710486133332530.]);
++    assert_eq!(eval(for_sum(true), &[x])?, Some(4493932458968805.5));
++    Ok(())
++}
++#[test]
++fn stddev_is_not_the_root_of_a_rounded_variance() -> Result<()> {
++    let s = make(StatsType::Population, Output::Stddev);
++    // sqrt(var_pop) in binary64 gives 11.14550233153366
++    assert_eq!(
++        eval(s, &[some(&[37., 40., 15.])])?,
++        Some(11.145502331533658)
++    );
++    Ok(())
++}
++#[test]
++fn wide_ratio_reaches_subnormals() -> Result<()> {
++    let p = |e| 2f64.powi(e);
++    let x = some(&[3. * p(-500), -p(-500), p(-580), 0.]);
++    let y = some(&[5. * p(-560), p(-560), p(-641), 0.]);
++    assert_eq!(
++        eval(for_pair(PairKind::CovarPop), &[y, x])?,
++        Some(f64::from_bits(0xb000))
++    );
++    Ok(())
++}
++#[test]
++fn a_null_on_either_side_drops_the_pair() -> Result<()> {
++    let y = arr(&[None, Some(1.), Some(3.), Some(9.)]);
++    let x = arr(&[Some(100.), Some(2.), Some(4.), None]);
++    for (kind, want) in [
++        (PairKind::AvgX, 3.),
++        (PairKind::AvgY, 2.),
++        (PairKind::Sxx, 2.),
++        (PairKind::Slope, 1.),
++        (PairKind::CovarPop, 1.),
++    ] {
++        assert_eq!(
++            eval(for_pair(kind), &[Arc::clone(&y), Arc::clone(&x)])?,
++            Some(want),
++            "{kind:?}"
++        );
++    }
++    Ok(())
++}
++#[test]
++fn sql_functions_use_the_reversible_state() -> Result<()> {
++    let schema = Schema::new(vec![
++        Field::new("y", DataType::Float64, true),
++        Field::new("x", DataType::Float64, true),
++    ]);
++    let check = |udf: Arc<AggregateUDF>, n: usize, want: f64| -> Result<()> {
++        let fields: Vec<_> = (0..n).map(|i| Arc::new(schema.field(i).clone())).collect();
++        let exprs = (0..n)
++            .map(|i| col(schema.field(i).name(), &schema))
++            .collect::<Result<Vec<_>>>()?;
++        let mut a = udf.create_sliding_accumulator(AccumulatorArgs {
++            return_field: Arc::new(Field::new("r", DataType::Float64, true)),
++            schema: &schema,
++            expr_fields: &fields,
++            ignore_nulls: false,
++            order_bys: &[],
++            is_reversed: false,
++            name: "r",
++            is_distinct: false,
++            exprs: &exprs,
++        })?;
++        let cols = [some(&[1e20, 4., 2.]), some(&[1e20, 1., 2.])];
++        a.update_batch(&cols[..n])?;
++        a.retract_batch(&cols[..n].iter().map(|c| c.slice(0, 1)).collect::<Vec<_>>())?;
++        assert_eq!(a.evaluate()?, ScalarValue::from(want), "{}", udf.name());
++        Ok(())
++    };
++    check(crate::sum::sum_udaf(), 1, 6.)?;
++    check(crate::average::avg_udaf(), 1, 3.)?;
++    check(crate::variance::var_pop_udaf(), 1, 1.)?;
++    check(crate::stddev::stddev_pop_udaf(), 1, 1.)?;
++    check(crate::correlation::corr_udaf(), 2, -1.)?;
++    check(crate::covariance::covar_pop_udaf(), 2, -0.5)?;
++    check(crate::covariance::covar_samp_udaf(), 2, -1.)?;
++    check(crate::regr::regr_slope_udaf(), 2, -2.)?;
++    check(crate::regr::regr_intercept_udaf(), 2, 6.)
++}
++
++#[test]
++fn expanding_state_and_results_across_batches() -> Result<()> {
++    let schema = Schema::new(vec![
++        Field::new("y", DataType::Float64, true),
++        Field::new("x", DataType::Float64, true),
++    ]);
++    let fields = schema.fields();
++    let exprs = [col("y", &schema)?, col("x", &schema)?];
++    let base = 2f64.powi(52);
++    let cancel = some(&[1., 1e20, -1e20]);
++    let offset = some(&[base, base, base + 1.]);
++    let tags = some(&[2., 2., 3.]);
++    for (udf, inputs, want) in [
++        (crate::sum::sum_udaf(), vec![Arc::clone(&cancel)], 1.),
++        (crate::average::avg_udaf(), vec![cancel], 1. / 3.),
++        (
++            crate::variance::var_pop_udaf(),
++            vec![Arc::clone(&offset)],
++            2. / 9.,
++        ),
++        (crate::correlation::corr_udaf(), vec![offset, tags], 1.),
++    ] {
++        let n = inputs.len();
++        let args = AccumulatorArgs {
++            return_field: Arc::new(Field::new("r", DataType::Float64, true)),
++            schema: &schema,
++            expr_fields: &fields[..n],
++            ignore_nulls: false,
++            order_bys: &[],
++            is_reversed: false,
++            name: "r",
++            is_distinct: false,
++            exprs: &exprs[..n],
++        };
++        let mut ordinary = udf.accumulator(args.clone())?;
++        let mut observed = udf.create_expanding_accumulator(args.clone(), true)?;
++        let mut plain = udf.create_expanding_accumulator(args.clone(), false)?;
++        for i in 0..3 {
++            let chunk = inputs.iter().map(|v| v.slice(i, 1)).collect::<Vec<_>>();
++            for acc in [&mut ordinary, &mut observed, &mut plain] {
++                acc.update_batch(&chunk)?;
++            }
++            assert_eq!(observed.evaluate()?, plain.evaluate()?);
++        }
++        assert_eq!(observed.evaluate()?, ScalarValue::Float64(Some(want)));
++        let state = observed.state()?;
++        match udf.name() {
++            "sum" => assert_eq!(state, vec![ScalarValue::from(1.)]),
++            "avg" => {
++                assert_eq!(state, vec![ScalarValue::from(3u64), ScalarValue::from(1.)])
++            }
++            _ => assert_eq!(state, ordinary.state()?),
++        }
++        // The observer's partial fields are consumed by an ordinary aggregate.
++        let columns = state
++            .iter()
++            .map(ScalarValue::to_array)
++            .collect::<Result<Vec<_>>>()?;
++        let mut merged = udf.accumulator(args)?;
++        merged.merge_batch(&columns)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn expanding_totals_export_empty_and_rounded_state() -> Result<()> {
++    let mut avg = for_sum(true);
++    avg.update_batch(&[arr(&[None])])?;
++    assert_eq!(
++        avg.state()?,
++        vec![ScalarValue::UInt64(None), ScalarValue::Float64(None)]
++    );
++    avg.update_batch(&[some(&[f64::MAX, f64::MAX])])?;
++    assert_eq!(avg.evaluate()?, ScalarValue::Float64(Some(f64::MAX)));
++    assert_eq!(
++        avg.state()?,
++        vec![ScalarValue::from(2u64), ScalarValue::from(f64::INFINITY)]
++    );
++    Ok(())
++}
++
++#[test]
++fn extra_departures_reset_the_window() -> Result<()> {
++    for (mut a, n) in [
++        (for_sum(false), 1),
++        (for_sum(true), 1),
++        (make(StatsType::Population, Output::Variance), 1),
++        (make(StatsType::Population, Output::Stddev), 1),
++        (for_pair(PairKind::Corr), 2),
++        (for_pair(PairKind::R2), 2),
++    ] {
++        for first in [1.0, f64::MAX, f64::INFINITY] {
++            let col = arr(&[Some(first), None, Some(2.), Some(3.)]);
++            let input = vec![col; n];
++            let initial = input.iter().map(|v| v.slice(0, 3)).collect::<Vec<_>>();
++            a.update_batch(&initial)?;
++            a.retract_batch(&input)?;
++            assert_eq!(a.evaluate()?, ScalarValue::Float64(None));
++            a.retract_batch(&initial)?;
++            assert_eq!(a.evaluate()?, ScalarValue::Float64(None));
++        }
++        let input = vec![some(&[1., 2.]); n];
++        a.update_batch(&input)?;
++        assert!(matches!(a.evaluate()?, ScalarValue::Float64(Some(v)) if v.is_finite()));
++    }
++    Ok(())
++}
++
++#[test]
++fn growing_correlation_with_large_common_offset() -> Result<()> {
++    // The two products before centering exceed 127 significant bits.
++    let x = (0..8192)
++        .map(|i| 1e9 + (i % 11) as f64 / 100.)
++        .collect::<Vec<_>>();
++    let a = some(&x);
++    let b = some(&x.iter().map(|v| -v).collect::<Vec<_>>());
++    assert_eq!(eval(for_pair(PairKind::Corr), &[a, b])?, Some(-1.));
++    Ok(())
++}
+diff --git a/datafusion/functions-aggregate/src/sliding_variance/stats.rs b/datafusion/functions-aggregate/src/sliding_variance/stats.rs
+new file mode 100644
+index 0000000..88d952a
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/sliding_variance/stats.rs
+@@ -0,0 +1,681 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++//! Sliding statistics using exact totals. All products are formed from
++//! integer significands before any floating-point multiplication.
++
++use super::exact::{Exact, Products, Sum, Term};
++use arrow::array::ArrayRef;
++use datafusion_common::cast::as_float64_array;
++use datafusion_common::{Result, ScalarValue, not_impl_err};
++use datafusion_expr::Accumulator;
++use std::mem::size_of_val;
++
++#[derive(Debug, Clone, Copy)]
++pub(crate) enum PairKind {
++    CovarPop,
++    CovarSamp,
++    Corr,
++    Slope,
++    Intercept,
++    R2,
++    Sxx,
++    Syy,
++    Sxy,
++    AvgX,
++    AvgY,
++}
++
++#[derive(Debug, Default)]
++struct Column {
++    finite: Sum,
++    nan: u64,
++    pos: u64,
++    neg: u64,
++}
++
++fn change_count(n: &mut u64, remove: bool) {
++    if remove {
++        *n -= 1;
++    } else {
++        *n += 1;
++    }
++}
++
++impl Column {
++    #[inline]
++    fn change(&mut self, x: f64, remove: bool) -> Term {
++        if x.is_finite() {
++            let t = Term::finite(x);
++            self.finite.change(t, remove);
++            return t;
++        }
++        let c = if x.is_nan() {
++            &mut self.nan
++        } else if x.is_sign_negative() {
++            &mut self.neg
++        } else {
++            &mut self.pos
++        };
++        change_count(c, remove);
++        if remove {
++            self.finite.change(Term::default(), true);
++        }
++        Term::default()
++    }
++
++    fn special(&self) -> Option<f64> {
++        if self.nan != 0 || (self.pos != 0 && self.neg != 0) {
++            Some(f64::NAN)
++        } else if self.pos != 0 {
++            Some(f64::INFINITY)
++        } else if self.neg != 0 {
++            Some(f64::NEG_INFINITY)
++        } else {
++            None
++        }
++    }
++    fn divided(&self, d: &Exact) -> f64 {
++        self.special()
++            .unwrap_or_else(|| self.finite.value().ratio(d, false))
++    }
++}
++
++#[derive(Debug)]
++pub(super) struct Univariate {
++    pub(super) average: bool,
++    column: Column,
++    count: u64,
++}
++#[derive(Debug)]
++pub(super) struct Bivariate {
++    kind: PairKind,
++    count: u64,
++    x: Column,
++    y: Column,
++    xx: Products,
++    yy: Products,
++    xy: Products,
++}
++
++pub(crate) fn for_sum(average: bool) -> Box<dyn Accumulator> {
++    Box::new(Window(Univariate {
++        average,
++        column: Column::default(),
++        count: 0,
++    }))
++}
++pub(crate) fn for_pair(kind: PairKind) -> Box<dyn Accumulator> {
++    Box::new(Window(Bivariate {
++        kind,
++        count: 0,
++        x: Column::default(),
++        y: Column::default(),
++        xx: Products::default(),
++        yy: Products::default(),
++        xy: Products::default(),
++    }))
++}
++
++trait Statistic: std::fmt::Debug + Send + Sync {
++    fn change(&mut self, input: &[ArrayRef], remove: bool) -> Result<()>;
++    fn result(&self) -> Option<f64>;
++    fn state(&self) -> Result<Vec<ScalarValue>> {
++        not_impl_err!("Sliding statistics have no partial aggregation state")
++    }
++    fn extra_bytes(&self) -> usize;
++}
++
++#[derive(Debug)]
++struct Window<S: Statistic>(S);
++impl<S: Statistic + 'static> Accumulator for Window<S> {
++    fn update_batch(&mut self, input: &[ArrayRef]) -> Result<()> {
++        self.0.change(input, false)
++    }
++    fn supports_retract_batch(&self) -> bool {
++        true
++    }
++    fn retract_batch(&mut self, input: &[ArrayRef]) -> Result<()> {
++        self.0.change(input, true)
++    }
++    fn size(&self) -> usize {
++        size_of_val(self) + self.0.extra_bytes()
++    }
++    fn evaluate(&mut self) -> Result<ScalarValue> {
++        Ok(ScalarValue::Float64(self.0.result()))
++    }
++    fn state(&mut self) -> Result<Vec<ScalarValue>> {
++        self.0.state()
++    }
++    fn merge_batch(&mut self, _input: &[ArrayRef]) -> Result<()> {
++        not_impl_err!("Sliding statistics cannot merge partial aggregates")
++    }
++}
++
++impl Statistic for Univariate {
++    // Observers consume the ordinary SUM / AVG fields. Only the exported
++    // sum is rounded to Float64. AVG itself divides the exact total.
++    fn state(&self) -> Result<Vec<ScalarValue>> {
++        let count = (self.count != 0).then_some(self.count);
++        let sum =
++            ScalarValue::Float64(count.map(|_| self.column.divided(&Exact::count(1))));
++        if self.average {
++            Ok(vec![ScalarValue::UInt64(count), sum])
++        } else {
++            Ok(vec![sum])
++        }
++    }
++
++    fn change(&mut self, input: &[ArrayRef], remove: bool) -> Result<()> {
++        for x in as_float64_array(&input[0])?.iter().flatten() {
++            // The last removal clears every moment below. Extra departures
++            // also leave an empty frame, as in the ordinary variance accumulator.
++            if remove && self.count <= 1 {
++                self.count = 0;
++                break;
++            }
++            change_count(&mut self.count, remove);
++            self.column.change(x, remove);
++        }
++        if self.count == 0 {
++            self.column = Column::default();
++        }
++        Ok(())
++    }
++    fn result(&self) -> Option<f64> {
++        (self.count > 0).then(|| {
++            self.column
++                .divided(&Exact::count(if self.average { self.count } else { 1 }))
++        })
++    }
++    fn extra_bytes(&self) -> usize {
++        self.column.finite.extra_bytes()
++    }
++}
++
++impl Bivariate {
++    // Center before rounding. A large common offset can make an interval
++    // for the raw moments useless even when every centered product fits.
++    fn compact_correlation(&self) -> Option<f64> {
++        let Sum::Small(sx) = self.x.finite else {
++            return None;
++        };
++        let Sum::Small(sy) = self.y.finite else {
++            return None;
++        };
++        let Products::Small(xx) = self.xx else {
++            return None;
++        };
++        let Products::Small(yy) = self.yy else {
++            return None;
++        };
++        let Products::Small(xy) = self.xy else {
++            return None;
++        };
++        let dx = xx.centered(self.count, sx, sx)?;
++        let dy = yy.centered(self.count, sy, sy)?;
++        if dx.zero() || dy.zero() {
++            return None;
++        }
++        let cross = xy.centered(self.count, sx, sy)?;
++        let root = matches!(self.kind, PairKind::Corr);
++        let value = cross.square_ratio(&dx, &dy, root);
++        Some(if root && cross.negative() {
++            -value
++        } else {
++            value
++        })
++    }
++
++    fn bounded_result(&self) -> Option<f64> {
++        use super::bounds::Bounds;
++        use PairKind::*;
++
++        if matches!(self.kind, Corr | R2)
++            && let Some(quick) = self.compact_correlation()
++        {
++            return Some(quick);
++        }
++        if !(self.xx.wide() || self.yy.wide() || self.xy.wide()) {
++            return None;
++        }
++        let n = Bounds::count(self.count);
++        let x = self.x.finite.bounds();
++        let y = self.y.finite.bounds();
++        let dx = || n.mul(self.xx.bounds()).sub(x.mul(x));
++        let dy = || n.mul(self.yy.bounds()).sub(y.mul(y));
++        match self.kind {
++            Sxx => return dx().ratio(n, false),
++            Syy => return dy().ratio(n, false),
++            _ => {}
++        }
++        let cross = n.mul(self.xy.bounds()).sub(x.mul(y));
++        match self.kind {
++            Sxy => return cross.ratio(n, false),
++            CovarPop => return cross.ratio(n.times(n), false),
++            CovarSamp => {
++                return cross.ratio(n.times(Bounds::count(self.count - 1)), false);
++            }
++            _ => {}
++        }
++        let dx = dx();
++        if !dx.positive() {
++            return None;
++        }
++        match self.kind {
++            Slope => cross.ratio(dx, false),
++            Intercept => y.mul(dx).sub(x.mul(cross)).ratio(n.times(dx), false),
++            Corr | R2 => {
++                let negative = cross.negative()?;
++                let dy = dy();
++                if !dy.positive() {
++                    return None;
++                }
++                let root = matches!(self.kind, Corr);
++                let value = cross.times(cross).ratio(dx.times(dy), root)?;
++                Some(if root && negative { -value } else { value })
++            }
++            _ => None,
++        }
++    }
++}
++
++impl Statistic for Bivariate {
++    fn change(&mut self, input: &[ArrayRef], remove: bool) -> Result<()> {
++        use PairKind::*;
++        let y = as_float64_array(&input[0])?;
++        let x = as_float64_array(&input[1])?;
++        // Regression functions are called with Y first. Even AVGX must
++        // discard an X when its Y is null. Do not multiply unrelated sums.
++        let xx = matches!(self.kind, Sxx | Corr | Slope | Intercept | R2);
++        let yy = matches!(self.kind, Syy | Corr | R2);
++        let xy = !matches!(self.kind, AvgX | AvgY | Sxx | Syy);
++        for (x, y) in x.iter().zip(y) {
++            let (Some(x), Some(y)) = (x, y) else {
++                continue;
++            };
++            // The last removal clears every moment below. Extra departures
++            // also leave an empty frame, as in the ordinary variance accumulator.
++            if remove && self.count <= 1 {
++                self.count = 0;
++                break;
++            }
++            change_count(&mut self.count, remove);
++            let a = if xx || xy || matches!(self.kind, AvgX) {
++                self.x.change(x, remove)
++            } else {
++                Term::default()
++            };
++            let b = if yy || xy || matches!(self.kind, AvgY) {
++                self.y.change(y, remove)
++            } else {
++                Term::default()
++            };
++            if xx {
++                self.xx.change(a.product(a), remove);
++            }
++            if yy {
++                self.yy.change(b.product(b), remove);
++            }
++            if xy {
++                self.xy.change(a.product(b), remove);
++            }
++        }
++        if self.count == 0 {
++            self.xx = Products::default();
++            self.yy = Products::default();
++            self.xy = Products::default();
++            self.x = Column::default();
++            self.y = Column::default();
++        }
++        Ok(())
++    }
++    fn extra_bytes(&self) -> usize {
++        self.x.finite.extra_bytes()
++            + self.y.finite.extra_bytes()
++            + self.xx.extra_bytes()
++            + self.yy.extra_bytes()
++            + self.xy.extra_bytes()
++    }
++
++    fn result(&self) -> Option<f64> {
++        use PairKind::*;
++        let k = self.kind;
++        let n = Exact::count(self.count);
++        if self.count == 0 {
++            return None;
++        }
++        if matches!(k, AvgX) {
++            return Some(self.x.divided(&n));
++        }
++        if matches!(k, AvgY) {
++            return Some(self.y.divided(&n));
++        }
++        let (sx, sy) = (self.x.special(), self.y.special());
++        // Follow CORR's NULL behavior for a NaN mean on one axis.
++        if matches!(k, Corr)
++            && (sx.is_some_and(f64::is_nan) || sy.is_some_and(f64::is_nan))
++        {
++            return (sx.is_some_and(f64::is_nan) && sy.is_some_and(f64::is_nan))
++                .then_some(f64::NAN);
++        }
++        if self.count == 1 && matches!(k, CovarSamp | Corr | Slope | Intercept | R2) {
++            return None;
++        }
++        if sx.is_none()
++            && sy.is_none()
++            && let Some(answer) = self.bounded_result()
++        {
++            return Some(answer);
++        }
++        self.exact_result(sx, sy, n)
++    }
++}
++
++impl Bivariate {
++    fn exact_result(&self, sx: Option<f64>, sy: Option<f64>, n: Exact) -> Option<f64> {
++        use PairKind::*;
++        let k = self.kind;
++        let x = self.x.finite.value();
++        let y = self.y.finite.value();
++        let dx = || n.mul(&self.xx.value()).sub(x.mul(&x));
++        let dy = || n.mul(&self.yy.value()).sub(y.mul(&y));
++        if sx.is_some() || sy.is_some() {
++            // A finite constant axis still makes the corresponding ratio
++            // undefined when the other axis contains an infinity.
++            if (sx.is_none() && matches!(k, Corr | Slope | Intercept | R2) && dx().zero())
++                || (sy.is_none() && matches!(k, Corr | R2) && dy().zero())
++            {
++                return None;
++            }
++            return Some(f64::NAN);
++        }
++        if matches!(k, Sxx) {
++            return Some(dx().ratio(&n, false));
++        }
++        if matches!(k, Syy) {
++            return Some(dy().ratio(&n, false));
++        }
++        let cross = n.mul(&self.xy.value()).sub(x.mul(&y));
++        if matches!(k, Sxy) {
++            return Some(cross.ratio(&n, false));
++        }
++        if matches!(k, CovarPop | CovarSamp) {
++            let divisor = n.mul(&Exact::count(
++                self.count - u64::from(matches!(k, CovarSamp)),
++            ));
++            return Some(cross.ratio(&divisor, false));
++        }
++        let dx = dx();
++        if dx.zero() {
++            return None;
++        }
++        if matches!(k, Slope) {
++            return Some(cross.ratio(&dx, false));
++        }
++        if matches!(k, Intercept) {
++            // Keep the slope exact through the subtraction.
++            return Some(y.mul(&dx).sub(x.mul(&cross)).ratio(&n.mul(&dx), false));
++        }
++        let dy = dy();
++        if dy.zero() {
++            return None;
++        }
++        let corr = matches!(k, Corr);
++        let value = cross.square_ratio(&dx, &dy, corr);
++        Some(if corr && cross.negative() {
++            -value
++        } else {
++            value
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use PairKind::*;
++    use arrow::array::Float64Array;
++    use std::sync::Arc;
++
++    fn col(x: &[f64]) -> ArrayRef {
++        Arc::new(Float64Array::from(x.to_vec()))
++    }
++    fn value(a: &mut dyn Accumulator) -> Result<Option<f64>> {
++        let ScalarValue::Float64(v) = a.evaluate()? else {
++            panic!("expected Float64")
++        };
++        Ok(v)
++    }
++    #[test]
++    fn inactive_prefix_cannot_change_direction() -> Result<()> {
++        for (which, expected) in [
++            (CovarPop, -0.5),
++            (CovarSamp, -1.),
++            (Corr, -1.),
++            (Slope, -2.),
++            (Intercept, 6.),
++            (R2, 1.),
++            (Sxx, 0.5),
++            (Syy, 2.),
++            (Sxy, -1.),
++            (AvgX, 1.5),
++            (AvgY, 3.),
++        ] {
++            for gone in [
++                1e9,
++                f64::MAX,
++                -f64::MAX,
++                f64::NAN,
++                f64::INFINITY,
++                f64::NEG_INFINITY,
++            ] {
++                let mut s = for_pair(which);
++                assert_eq!(value(&mut *s)?, None);
++                s.update_batch(&[col(&[gone, 4., 2.]), col(&[gone, 1., 2.])])?;
++                s.retract_batch(&[col(&[gone]), col(&[gone])])?;
++                assert_eq!(value(&mut *s)?, Some(expected), "{which:?} prefix {gone:?}");
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn signed_infinities_and_finite_overflow_are_reversible() -> Result<()> {
++        let mut s = for_sum(false);
++        s.update_batch(&[col(&[
++            f64::NAN,
++            f64::NEG_INFINITY,
++            f64::INFINITY,
++            1e20,
++            1.,
++            2.,
++        ])])?;
++        assert!(value(&mut *s)?.unwrap().is_nan());
++        s.retract_batch(&[col(&[f64::NAN])])?;
++        assert!(value(&mut *s)?.unwrap().is_nan());
++        s.retract_batch(&[col(&[f64::NEG_INFINITY])])?;
++        assert_eq!(value(&mut *s)?, Some(f64::INFINITY));
++        s.retract_batch(&[col(&[f64::INFINITY, 1e20])])?;
++        assert_eq!(value(&mut *s)?, Some(3.));
++        s.retract_batch(&[col(&[1., 2.])])?;
++        assert_eq!(value(&mut *s)?, None);
++        let mut a = for_sum(true);
++        a.update_batch(&[col(&[f64::MAX, f64::MAX])])?;
++        assert_eq!(value(&mut *a)?, Some(f64::MAX));
++        Ok(())
++    }
++
++    #[test]
++    fn constant_finite_axis_still_has_zero_variance() -> Result<()> {
++        let fixed = col(&[7., 7.]);
++        let other = col(&[1., f64::INFINITY]);
++        for kind in [Corr, R2, Slope, Intercept] {
++            let mut s = for_pair(kind);
++            s.update_batch(&[other.clone(), fixed.clone()])?;
++            assert_eq!(value(&mut *s)?, None);
++        }
++        for kind in [Corr, R2] {
++            let mut s = for_pair(kind);
++            s.update_batch(&[fixed.clone(), other.clone()])?;
++            assert_eq!(value(&mut *s)?, None);
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn zeros_do_not_pin_storage() -> Result<()> {
++        for width in [1, 2] {
++            let mut s = if width == 1 {
++                for_sum(false)
++            } else {
++                for_pair(Corr)
++            };
++            let small = s.size();
++            let mut data = vec![f64::from_bits(1), 1.];
++            data.extend([0.; 256]);
++            s.update_batch(&vec![col(&data); width])?;
++            assert!(s.size() > small);
++            s.retract_batch(&vec![col(&data[..256]); width])?;
++            assert_eq!(s.size(), small);
++            assert_eq!(value(&mut *s)?, if width == 1 { Some(0.) } else { None });
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn compact_after_extreme_prefix() -> Result<()> {
++        for (kind, mut s) in [
++            ("sum", for_sum(false)),
++            ("avg", for_sum(true)),
++            ("covar", for_pair(CovarPop)),
++            ("corr", for_pair(Corr)),
++            ("slope", for_pair(Slope)),
++        ] {
++            let base = s.size();
++            let mut data = vec![f64::MAX];
++            data.extend([-7.; 255]);
++            data.extend([-2., -1.]);
++            let columns = if matches!(kind, "sum" | "avg") { 1 } else { 2 };
++            s.update_batch(&vec![col(&data); columns])?;
++            let expanded = s.size();
++            assert!(expanded > base);
++            s.retract_batch(&vec![col(&data[..256]); columns])?;
++            let after = s.size();
++            assert_eq!(after, base);
++            let expected = match kind {
++                "sum" => -3.,
++                "avg" => -1.5,
++                "covar" => 0.25,
++                _ => 1.,
++            };
++            assert_eq!(value(&mut *s)?, Some(expected));
++            println!(
++                "memory {kind} compact={base} expanded={expanded} recovered={after}"
++            );
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn rounding_certificate_matches_exact_results() {
++        // Compare every accepted result directly with the unshortened
++        // rational calculation, including cancellation and signed inputs.
++        let mut totals = Bivariate {
++            kind: Corr,
++            count: 0,
++            x: Column::default(),
++            y: Column::default(),
++            xx: Products::default(),
++            yy: Products::default(),
++            xy: Products::default(),
++        };
++        let change = |s: &mut Bivariate, x: f64, y: f64, remove: bool| {
++            let a = s.x.change(x, remove);
++            let b = s.y.change(y, remove);
++            s.xx.change(a.product(a), remove);
++            s.yy.change(b.product(b), remove);
++            s.xy.change(a.product(b), remove);
++            change_count(&mut s.count, remove);
++        };
++        let mut accepted = 0;
++        let mut declined = 0;
++        for (mode, width, len) in [
++            (0, 512, 16384),
++            (0, 5, 16384),
++            (1, 17, 1024),
++            (2, 11, 1024),
++            (3, 9, 512),
++            (4, 5, 512),
++        ] {
++            let pair = |i: usize| {
++                let x = (((i * 73 + 11) % 811) as f64 - 405.) / 100.;
++                let y = (((i * 281 + 53) % 977) as f64 - 488.) / 100.;
++                match mode {
++                    0 => (x, y),
++                    1 => (x + 1e9, y - 1e10),
++                    2 => (x, if i % 2 == 0 { -x } else { x }),
++                    3 => {
++                        let power = |k: usize| {
++                            f64::from_bits((((k * 137 + 9) % 2045 + 1) as u64) << 52)
++                        };
++                        (x * power(i), y * power(i + 6))
++                    }
++                    _ => (x, -x + f64::EPSILON),
++                }
++            };
++            let mut fast = 0;
++            for i in 0..len {
++                let (x, y) = pair(i);
++                change(&mut totals, x, y, false);
++                if i >= width {
++                    let (x, y) = pair(i - width);
++                    change(&mut totals, x, y, true);
++                }
++                if i == 0 {
++                    continue;
++                }
++                for k in [
++                    Corr, R2, CovarPop, CovarSamp, Sxx, Syy, Sxy, Slope, Intercept,
++                ] {
++                    totals.kind = k;
++                    let Some(guess) = totals.bounded_result() else {
++                        declined += 1;
++                        continue;
++                    };
++                    let exact = totals
++                        .exact_result(None, None, Exact::count(totals.count))
++                        .unwrap();
++                    assert_eq!(
++                        exact.to_bits(),
++                        guess.to_bits(),
++                        "{mode} {i} {k:?} {guess} vs {exact}"
++                    );
++                    accepted += 1;
++                    fast += usize::from(matches!(k, Corr));
++                }
++            }
++            if mode == 0 {
++                assert!(fast > len * 9 / 10);
++            }
++            if mode == 1 {
++                // Large offsets defeated the raw-moment interval. These
++                // centered products all fit and must match the exact answer.
++                assert_eq!(fast, len - 1);
++            }
++            println!(
++                "certified correlation mode={mode} width={width} {fast}/{}",
++                len - 1
++            );
++            for i in len - width..len {
++                let (x, y) = pair(i);
++                change(&mut totals, x, y, true);
++            }
++            assert_eq!(totals.count, 0);
++            assert!(totals.x.finite.value().zero() && totals.xx.value().zero());
++        }
++        assert!(accepted > 0 && declined > 0);
++        println!("certified {accepted} fallback {declined}");
++    }
++}
+diff --git a/datafusion/functions-aggregate/src/stddev.rs b/datafusion/functions-aggregate/src/stddev.rs
+index 1e0dad9..872db32 100644
+--- a/datafusion/functions-aggregate/src/stddev.rs
++++ b/datafusion/functions-aggregate/src/stddev.rs
+@@ -102,6 +102,27 @@ impl AggregateUDFImpl for Stddev {
+         .collect())
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        Ok(crate::sliding_variance::make(
++            StatsType::Sample,
++            crate::sliding_variance::Output::Stddev,
++        ))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return not_impl_err!("STDDEV_POP(DISTINCT) aggregations are not available");
+@@ -210,6 +231,27 @@ impl AggregateUDFImpl for StddevPop {
+         .collect())
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        Ok(crate::sliding_variance::make(
++            StatsType::Population,
++            crate::sliding_variance::Output::Stddev,
++        ))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return not_impl_err!("STDDEV_POP(DISTINCT) aggregations are not available");
+diff --git a/datafusion/functions-aggregate/src/sum.rs b/datafusion/functions-aggregate/src/sum.rs
+index b94f0e7..894ada1 100644
+--- a/datafusion/functions-aggregate/src/sum.rs
++++ b/datafusion/functions-aggregate/src/sum.rs
+@@ -304,6 +304,21 @@ impl AggregateUDFImpl for Sum {
+         downcast_sum!(args, helper)
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        _needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        if !args.is_distinct
++            && args.return_type() == &DataType::Float64
++            && matches!(args.expr_fields, [field] if field.data_type() == &DataType::Float64)
++        {
++            Ok(crate::sliding_variance::for_sum(false))
++        } else {
++            self.accumulator(args)
++        }
++    }
++
+     fn create_sliding_accumulator(
+         &self,
+         args: AccumulatorArgs,
+@@ -321,8 +336,11 @@ impl AggregateUDFImpl for Sum {
+                     args.expr_fields[0].data_type()
+                 ),
+             }
++        } else if args.return_type() == &DataType::Float64
++            && matches!(args.expr_fields, [field] if field.data_type() == &DataType::Float64)
++        {
++            Ok(crate::sliding_variance::for_sum(false))
+         } else {
+-            // non‐distinct path: existing sliding sum
+             macro_rules! helper {
+                 ($t:ty, $dt:expr) => {
+                     Ok(Box::new(SlidingSumAccumulator::<$t>::new($dt.clone())))
+diff --git a/datafusion/functions-aggregate/src/variance.rs b/datafusion/functions-aggregate/src/variance.rs
+index bc8837f..7a33025 100644
+--- a/datafusion/functions-aggregate/src/variance.rs
++++ b/datafusion/functions-aggregate/src/variance.rs
+@@ -109,6 +109,27 @@ impl AggregateUDFImpl for VarianceSample {
+         }
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        Ok(crate::sliding_variance::make(
++            StatsType::Sample,
++            crate::sliding_variance::Output::Variance,
++        ))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return Ok(Box::new(DistinctVarianceAccumulator::new(
+@@ -214,6 +235,27 @@ impl AggregateUDFImpl for VariancePopulation {
+         }
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        crate::sliding_variance::expanding(self, args, needs_state)
++    }
++
++    fn create_sliding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++    ) -> Result<Box<dyn Accumulator>> {
++        if args.is_distinct {
++            return self.accumulator(args);
++        }
++        Ok(crate::sliding_variance::make(
++            StatsType::Population,
++            crate::sliding_variance::Output::Variance,
++        ))
++    }
++
+     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+         if acc_args.is_distinct {
+             return Ok(Box::new(DistinctVarianceAccumulator::new(
+diff --git a/datafusion/physical-expr/src/aggregate.rs b/datafusion/physical-expr/src/aggregate.rs
+index 9c0d489..b9694c6 100644
+--- a/datafusion/physical-expr/src/aggregate.rs
++++ b/datafusion/physical-expr/src/aggregate.rs
+@@ -741,7 +741,19 @@ impl AggregateFunctionExpr {
+     /// the accumulator expects the same number of arguments as `expressions` and must
+     /// return states with the same description as `state_fields`
+     pub fn create_accumulator(&self) -> Result<Box<dyn Accumulator>> {
+-        let acc_args = AccumulatorArgs {
++        self.fun.accumulator(self.accumulator_args())
++    }
++
++    pub(crate) fn create_expanding_accumulator(
++        &self,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        self.fun
++            .create_expanding_accumulator(self.accumulator_args(), needs_state)
++    }
++
++    fn accumulator_args(&self) -> AccumulatorArgs<'_> {
++        AccumulatorArgs {
+             return_field: Arc::clone(&self.return_field),
+             schema: &self.schema,
+             expr_fields: &self.arg_fields,
+@@ -751,9 +763,7 @@ impl AggregateFunctionExpr {
+             name: &self.name,
+             is_reversed: self.is_reversed,
+             exprs: &self.args,
+-        };
+-
+-        self.fun.accumulator(acc_args)
++        }
+     }
+ 
+     /// Creates an accumulator and supplies optional aggregate-owned metrics.
+@@ -839,19 +849,9 @@ impl AggregateFunctionExpr {
+ 
+     /// Creates accumulator implementation that supports retract
+     pub fn create_sliding_accumulator(&self) -> Result<Box<dyn Accumulator>> {
+-        let args = AccumulatorArgs {
+-            return_field: Arc::clone(&self.return_field),
+-            schema: &self.schema,
+-            expr_fields: &self.arg_fields,
+-            ignore_nulls: self.ignore_nulls,
+-            order_bys: self.order_bys.as_ref(),
+-            is_distinct: self.is_distinct,
+-            name: &self.name,
+-            is_reversed: self.is_reversed,
+-            exprs: &self.args,
+-        };
+-
+-        let accumulator = self.fun.create_sliding_accumulator(args)?;
++        let accumulator = self
++            .fun
++            .create_sliding_accumulator(self.accumulator_args())?;
+ 
+         // Accumulators that have window frame startings different
+         // than `UNBOUNDED PRECEDING`, such as `1 PRECEDING`, need to
+diff --git a/datafusion/physical-expr/src/window/aggregate.rs b/datafusion/physical-expr/src/window/aggregate.rs
+index 758abc8..8079dc1 100644
+--- a/datafusion/physical-expr/src/window/aggregate.rs
++++ b/datafusion/physical-expr/src/window/aggregate.rs
+@@ -267,6 +267,15 @@ impl AggregateWindowExpr for PlainAggregateWindowExpr {
+         self.aggregate.create_accumulator()
+     }
+ 
++    fn get_evaluation_accumulator(
++        &self,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        // A whole partition is the final prefix evaluated once. Repeating
++        // its result should not select a different arithmetic implementation.
++        self.aggregate.create_expanding_accumulator(needs_state)
++    }
++
+     fn filter_expr(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+         self.filter.as_ref()
+     }
+diff --git a/datafusion/physical-expr/src/window/window_expr.rs b/datafusion/physical-expr/src/window/window_expr.rs
+index 39ea940..3ea12a3 100644
+--- a/datafusion/physical-expr/src/window/window_expr.rs
++++ b/datafusion/physical-expr/src/window/window_expr.rs
+@@ -191,6 +191,14 @@ pub trait AggregateWindowExpr: WindowExpr {
+     /// (non-sliding) expressions will return sliding (normal) accumulators.
+     fn get_accumulator(&self) -> Result<Box<dyn Accumulator>>;
+ 
++    /// The evaluator may skip preparing mergeable state if only results are read.
++    fn get_evaluation_accumulator(
++        &self,
++        _needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        self.get_accumulator()
++    }
++
+     /// Optional FILTER (WHERE ...) predicate for this window aggregate.
+     fn filter_expr(&self) -> Option<&Arc<dyn PhysicalExpr>>;
+ 
+@@ -211,7 +219,7 @@ pub trait AggregateWindowExpr: WindowExpr {
+ 
+     /// Evaluates the window function against the batch.
+     fn aggregate_evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
+-        let mut accumulator = self.get_accumulator()?;
++        let mut accumulator = self.get_evaluation_accumulator(false)?;
+         let mut last_range = Range { start: 0, end: 0 };
+         let sort_options = self.order_by().iter().map(|o| o.options).collect();
+         let mut window_frame_ctx =
+@@ -277,7 +285,7 @@ pub trait AggregateWindowExpr: WindowExpr {
+         let mut frames = frames.into_iter();
+         for partition in partitions {
+             let start = partition.start - offset;
+-            let mut accumulator = self.get_accumulator()?;
++            let mut accumulator = self.get_evaluation_accumulator(false)?;
+             let mut last_range = start..start;
+             let n_frames = if is_constant { 1 } else { partition.len() };
+             for frame in frames.by_ref().take(n_frames) {
+@@ -323,7 +331,8 @@ pub trait AggregateWindowExpr: WindowExpr {
+             .map(get_orderby_values);
+         for (partition_row, partition_batch_state) in partition_batches.iter() {
+             if !window_agg_state.contains_key(partition_row) {
+-                let accumulator = self.get_accumulator()?;
++                let accumulator =
++                    self.get_evaluation_accumulator(!eval_ctx.results_only)?;
+                 window_agg_state.insert(
+                     partition_row.clone(),
+                     WindowState {
+@@ -784,9 +793,17 @@ pub struct WindowEvalContext<'a> {
+     /// decide whether pending window frames can be finalized before their
+     /// partition receives more data.
+     pub most_recent_row: Option<&'a RecordBatch>,
++    // Default to preserving state for external stateful evaluators.
++    results_only: bool,
+ }
+ 
+ impl<'a> WindowEvalContext<'a> {
++    /// Set when the caller will never read finalized aggregate state.
++    pub fn with_results_only(mut self, results_only: bool) -> Self {
++        self.results_only = results_only;
++        self
++    }
++
+     /// Sets the most recent input row (see [`Self::most_recent_row`]).
+     pub fn with_most_recent_row(mut self, batch: Option<&'a RecordBatch>) -> Self {
+         self.most_recent_row = batch;
+diff --git a/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs b/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
+index 8761665..2219aeb 100644
+--- a/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
++++ b/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
+@@ -1402,7 +1402,8 @@ impl BoundedWindowAggStream {
+     fn compute_aggregates(&mut self) -> Result<Option<RecordBatch>> {
+         // calculate window cols
+         let eval_ctx = WindowEvalContext::default()
+-            .with_most_recent_row(self.most_recent_row.as_ref());
++            .with_most_recent_row(self.most_recent_row.as_ref())
++            .with_results_only(self.state_observer.is_none());
+         for (cur_window_expr, state) in
+             self.window_expr.iter().zip(&mut self.window_agg_states)
+         {
+diff --git a/datafusion/sqllogictest/test_files/window.slt b/datafusion/sqllogictest/test_files/window.slt
+index 0a44af5..f97a7de 100644
+--- a/datafusion/sqllogictest/test_files/window.slt
++++ b/datafusion/sqllogictest/test_files/window.slt
+@@ -452,11 +452,11 @@ FROM aggregate_test_100
+ ORDER BY c9
+ LIMIT 5
+ ----
+-46721.33333333174 31147.555555554496 216.151181660734 176.486700789477
+-2639429.333333332 1759619.5555555548 1624.632060908971 1326.50652299774
+-746202.3333333324 497468.2222222216 863.830037295146 705.314271954156
+-768422.9999999981 512281.9999999988 876.597399037892 715.738779164577
+-66526.3333333288 44350.88888888587 257.926992254259 210.596507304575
++46721.333333333336 31147.555555555555 216.151181660738 176.48670078948
++2639429.3333333335 1759619.5555555555 1624.632060908972 1326.506522997741
++746202.3333333334 497468.22222222225 863.830037295146 705.314271954157
++768423 512282 876.597399037894 715.738779164578
++66526.33333333333 44350.88888888889 257.926992254268 210.596507304582
+ 
+ # window_frame_rows_preceding_with_partition_unique_order_by
+ query IRI
+@@ -7189,6 +7189,72 @@ FROM (
+ 4 25 50 1
+ 5 25 50 1
+ 
++# Every statistic must forget an outlier once it leaves the frame. The two
++# remaining pairs lie on a line with slope -2.
++query RRRRRR
++SELECT s, a, vp, vs, sp, ss FROM (
++  SELECT
++    t,
++    sum(x) OVER w AS s,
++    avg(x) OVER w AS a,
++    var_pop(x) OVER w AS vp,
++    var_samp(x) OVER w AS vs,
++    stddev_pop(x) OVER w AS sp,
++    stddev_samp(x) OVER w AS ss
++  FROM (VALUES (1, 1e20), (2, 1.0), (3, 2.0)) v(t, x)
++  WINDOW w AS (ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
++)
++WHERE t = 3;
++----
++3 1.5 0.25 0.5 0.5 0.707106781187
++
++query RRRRRR
++SELECT cp, cs, r, slope, intercept, r2 FROM (
++  SELECT
++    t,
++    covar_pop(y, x) OVER w AS cp,
++    covar_samp(y, x) OVER w AS cs,
++    corr(y, x) OVER w AS r,
++    regr_slope(y, x) OVER w AS slope,
++    regr_intercept(y, x) OVER w AS intercept,
++    regr_r2(y, x) OVER w AS r2
++  FROM (VALUES (1, 1e20, 1e20), (2, 4.0, 1.0), (3, 2.0, 2.0)) v(t, y, x)
++  WINDOW w AS (ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
++)
++WHERE t = 3;
++----
++-0.5 -1 -1 -2 6 1
++
++query RRRRR
++SELECT ax, ay, sxx, syy, sxy FROM (
++  SELECT
++    t,
++    regr_avgx(y, x) OVER w AS ax,
++    regr_avgy(y, x) OVER w AS ay,
++    regr_sxx(y, x) OVER w AS sxx,
++    regr_syy(y, x) OVER w AS syy,
++    regr_sxy(y, x) OVER w AS sxy
++  FROM (VALUES (1, 1e20, 1e20), (2, 4.0, 1.0), (3, 2.0, 2.0)) v(t, y, x)
++  WINDOW w AS (ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
++)
++WHERE t = 3;
++----
++1.5 3 0.5 2 -1
++
++# Sliding totals are rounded once. Compare inside SQL because the runner prints
++# only 12 decimal places.
++query IBB
++SELECT
++  t,
++  sum(x) OVER (ORDER BY t ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) = 0.6::double,
++  avg(x) OVER (ORDER BY t ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) = 0.2::double
++FROM (VALUES (1, 0.1::double), (2, 0.2::double), (3, 0.3::double)) v(t, x)
++ORDER BY t;
++----
++1 false false
++2 false false
++3 true true
++
+ # Variance/stddev sliding-window regression test. Verifies that retracting
+ # the last valid row resets the aggregate state.
+ query IRRRR
+@@ -8228,6 +8294,71 @@ SELECT count(DISTINCT b) FROM (
+ ----
+ 7
+ 
++# The first and last running totals equal the first input, even if the
++# physical plan reverses the data. Test the comparison before formatting.
++query IB
++WITH v(t, x) AS (VALUES (1, 0.1::DOUBLE), (2, 0.2::DOUBLE), (3, -0.2::DOUBLE))
++SELECT t, sum(x) OVER w > 0.1::DOUBLE AS above_threshold
++FROM (SELECT * FROM v ORDER BY t ASC LIMIT 3) a
++WINDOW w AS (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
++ORDER BY t;
++----
++1 false
++2 true
++3 false
++
++query IB
++WITH v(t, x) AS (VALUES (1, 0.1::DOUBLE), (2, 0.2::DOUBLE), (3, -0.2::DOUBLE))
++SELECT t, sum(x) OVER w > 0.1::DOUBLE AS above_threshold
++FROM (SELECT * FROM v ORDER BY t DESC LIMIT 3) a
++WINDOW w AS (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
++ORDER BY t;
++----
++1 false
++2 true
++3 false
++
++# The mean can round to the wrong side of a unit step at 2^52.
++query R
++SELECT v FROM (
++  SELECT t, var_pop(4503599627370496::double + x) OVER
++    (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) v
++  FROM (VALUES (1, 0), (2, 0), (3, 1), (4, 2), (5, 3)) a(t, x)
++) WHERE t = 5;
++----
++1.36
++
++query R
++SELECT r FROM (
++  SELECT t, corr(4503599627370496::double + x, x + 2) OVER
++    (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) r
++  FROM (VALUES (1, 0), (2, 0), (3, 1)) a(t, x)
++) WHERE t = 3;
++----
++1
++
++# A reversed plan may retract rows for the same running SUM and AVG.
++# Keep both the value and the predicate independent of the input order.
++query RRB
++WITH v(t, x) AS (VALUES (1, 1::DOUBLE), (2, 1e20::DOUBLE), (3, -1e20::DOUBLE))
++SELECT s, a, s > 0 FROM (
++  SELECT t, sum(x) OVER w AS s, avg(x) OVER w AS a
++  FROM (SELECT * FROM v ORDER BY t ASC LIMIT 3) a
++  WINDOW w AS (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
++) WHERE t = 3;
++----
++1 0.333333333333 true
++
++query RRB
++WITH v(t, x) AS (VALUES (1, 1::DOUBLE), (2, 1e20::DOUBLE), (3, -1e20::DOUBLE))
++SELECT s, a, s > 0 FROM (
++  SELECT t, sum(x) OVER w AS s, avg(x) OVER w AS a
++  FROM (SELECT * FROM v ORDER BY t DESC LIMIT 3) a
++  WINDOW w AS (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
++) WHERE t = 3;
++----
++1 0.333333333333 true
++
+ # The SLT runner sets `target_partitions` to 4 instead of using the default, so
+ # restore that value rather than resetting.
+ statement ok
+diff --git a/datafusion/sqllogictest/test_files/window_frame_expiry.slt b/datafusion/sqllogictest/test_files/window_frame_expiry.slt
+new file mode 100644
+index 0000000..bd5ee97
+--- /dev/null
++++ b/datafusion/sqllogictest/test_files/window_frame_expiry.slt
+@@ -0,0 +1,46 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
++# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
++
++# #26222. Check both the active and expired non-finite rows.
++query IBB
++WITH d(i,x) AS (VALUES (1,1::DOUBLE),(2,'Infinity'::DOUBLE),(3,2::DOUBLE),
++ (4,3::DOUBLE),(5,'NaN'::DOUBLE),(6,4::DOUBLE),(7,5::DOUBLE)),
++r AS (SELECT i, sum(x) OVER w AS s, avg(x) OVER w AS a FROM d
++ WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW))
++SELECT i,
++ CASE WHEN i IN (2,3) THEN s='Infinity'::DOUBLE WHEN i IN (5,6) THEN isnan(s)
++ ELSE s=CASE i WHEN 1 THEN 1 WHEN 4 THEN 5 ELSE 9 END END,
++ CASE WHEN i IN (2,3) THEN a='Infinity'::DOUBLE WHEN i IN (5,6) THEN isnan(a)
++ ELSE a=CASE i WHEN 1 THEN 1 WHEN 4 THEN 2.5 ELSE 4.5 END END
++FROM r ORDER BY i;
++----
++1 true true
++2 true true
++3 true true
++4 true true
++5 true true
++6 true true
++7 true true
++
++# #28099. The slide moves both the outlier and a finite value out.
++query IRRRR
++WITH d(i,x) AS (VALUES (1,1e20::DOUBLE),(2,4::DOUBLE),(3,12::DOUBLE),(4,12::DOUBLE))
++SELECT * FROM (SELECT i, sum(x) OVER w, avg(x) OVER w, var_pop(x) OVER w, stddev_pop(x) OVER w
++ FROM d WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW))
++WHERE i>=3 ORDER BY i;
++----
++3 16 8 16 4
++4 24 12 0 0
++
++# A constant partition has the same rows as the last prefix.
++query RRRR
++WITH d(i,x) AS (VALUES (1,1::DOUBLE),(2,1e20::DOUBLE),(3,-1e20::DOUBLE))
++SELECT running, whole, ordered, a FROM (
++ SELECT i, sum(x) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) AS running,
++ sum(x) OVER () AS whole,
++ sum(x) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ordered,
++ avg(x) OVER () AS a FROM d
++) WHERE i = 3;
++----
++1 1 1 0.333333333333
+diff --git a/dev/update_function_docs.sh b/dev/update_function_docs.sh
+index c3e83be..5d02641 100755
+--- a/dev/update_function_docs.sh
++++ b/dev/update_function_docs.sh
+@@ -308,6 +308,23 @@ sum(salary) FILTER (WHERE salary > 0)
+ 
+ If no rows in the frame satisfy the filter for a given output row, `COUNT` yields `0` while `SUM`/`AVG`/`MIN`/`MAX` yield `NULL`.
+ 
++## Floating-point results in window frames
++
++For finite `Float64` inputs, non-distinct `SUM`, `AVG`, variance, standard deviation, covariance, correlation and regression statistics keep exact totals in growing and sliding windows. The totals describe only the current frame. The final result rounds to `Float64` once. This applies to the binary values after input conversion.
++
++For example, reversing the input to avoid a sort must preserve the last row of this running sum. The two large values cancel, leaving the first value in the frame.
++
++```sql
++SELECT t, sum(x) OVER w AS total, sum(x) OVER w > 0 AS positive
++FROM (VALUES (1, 1::double), (2, 1e20::double), (3, -1e20::double)) v(t, x)
++WINDOW w AS (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
++ORDER BY t;
++```
++
++At `t = 3`, the total is `1` and the predicate is true. A running total rounded at every step can lose the first value and return zero.
++
++Whole-partition windows use the same arithmetic as expanding windows. Grouped aggregates and partial states exported to state observers retain their ordinary precision limits. Their results can differ substantially under cancellation or overflow. Exact window totals can increase CPU cost and memory per active partition.
++
+ ## Aggregate functions
+ 
+ All [aggregate functions](aggregate_functions.md) can be used as window functions.
+diff --git a/docs/source/library-user-guide/upgrading/index.md b/docs/source/library-user-guide/upgrading/index.md
+index bced9d7..5dc9bdb 100644
+--- a/docs/source/library-user-guide/upgrading/index.md
++++ b/docs/source/library-user-guide/upgrading/index.md
+@@ -113,6 +113,21 @@ are concatenated, are not reserved yet.
+ 
+ [#27868]: https://github.com/apache/datafusion/pull/27868
+ 
++### Window statistics over `Float64`
++
++Non-distinct `SUM`, `AVG`, `VAR_*`, `STDDEV_*`, `COVAR_*`, `CORR` and regression
++statistics now round the result once on finite `Float64` inputs in growing,
++sliding and whole-partition windows ([#28099]). Earlier rows that have left a frame no
++longer affect its result. This can change comparisons as well as displayed
++digits. Grouped aggregates keep their previous arithmetic.
++
++Window state observers still receive ordinary partial fields. They cannot
++reconstruct an exact total in general. For example, the average of two
++maximum finite values fits in `Float64`, but the exported sum overflows.
++See [Floating-point results in window frames](../../user-guide/sql/window_functions.md#floating-point-results-in-window-frames).
++
++[#28099]: https://github.com/apache/datafusion/issues/28099
++
+ ### Removed temporary aggregation migration flag
+ 
+ The `datafusion.execution.enable_migration_aggregate` flag and the old
+diff --git a/docs/source/user-guide/sql/window_functions.md b/docs/source/user-guide/sql/window_functions.md
+index f9dcbad..121c3d4 100644
+--- a/docs/source/user-guide/sql/window_functions.md
++++ b/docs/source/user-guide/sql/window_functions.md
+@@ -145,6 +145,23 @@ sum(salary) FILTER (WHERE salary > 0)
+ 
+ If no rows in the frame satisfy the filter for a given output row, `COUNT` yields `0` while `SUM`/`AVG`/`MIN`/`MAX` yield `NULL`.
+ 
++## Floating-point results in window frames
++
++For finite `Float64` inputs, non-distinct `SUM`, `AVG`, variance, standard deviation, covariance, correlation and regression statistics keep exact totals in growing and sliding windows. The totals describe only the current frame. The final result rounds to `Float64` once. This applies to the binary values after input conversion.
++
++For example, reversing the input to avoid a sort must preserve the last row of this running sum. The two large values cancel, leaving the first value in the frame.
++
++```sql
++SELECT t, sum(x) OVER w AS total, sum(x) OVER w > 0 AS positive
++FROM (VALUES (1, 1::double), (2, 1e20::double), (3, -1e20::double)) v(t, x)
++WINDOW w AS (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
++ORDER BY t;
++```
++
++At `t = 3`, the total is `1` and the predicate is true. A running total rounded at every step can lose the first value and return zero.
++
++Whole-partition windows use the same arithmetic as expanding windows. Grouped aggregates and partial states exported to state observers retain their ordinary precision limits. Their results can differ substantially under cancellation or overflow. Exact window totals can increase CPU cost and memory per active partition.
++
+ ## Aggregate functions
+ 
+ All [aggregate functions](aggregate_functions.md) can be used as window functions.

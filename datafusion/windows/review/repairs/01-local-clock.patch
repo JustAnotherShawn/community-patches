@@ -1,0 +1,45 @@
+diff --git a/datafusion/expr/src/window_state.rs b/datafusion/expr/src/window_state.rs
+index ec99750..89294ab 100644
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -612,7 +612,7 @@ fn shift_local_time(nanos: i128, zone: &str, months: i128, days: i128) -> Option
+     };
+     if months != 0 {
+         let n = Months::new(u32::try_from(months.unsigned_abs()).ok()?);
+-        let local = time.naive_local();
++        let local = time.naive_utc().checked_add_offset(time.offset().fix())?;
+         time = resolve(if months > 0 {
+             local.checked_add_months(n)?
+         } else {
+@@ -621,7 +621,7 @@ fn shift_local_time(nanos: i128, zone: &str, months: i128, days: i128) -> Option
+     }
+     if days != 0 {
+         let n = Days::new(u64::try_from(days.unsigned_abs()).ok()?);
+-        let local = time.naive_local();
++        let local = time.naive_utc().checked_add_offset(time.offset().fix())?;
+         time = resolve(if days > 0 {
+             local.checked_add_days(n)?
+         } else {
+@@ -1418,6 +1418,22 @@ mod tests {
+     use arrow::array::{Float64Array, UInt64Array};
+     use arrow::datatypes::{Field, Schema};
+ 
++    #[test]
++    fn civil_shift_checks_local_clock_limits() {
++        // UTC is still representable, but applying the fixed offset to it
++        // leaves chrono's calendar before the month or day can be shifted.
++        let hi = DateTime::<chrono::Utc>::MAX_UTC.timestamp();
++        let lo = DateTime::<chrono::Utc>::MIN_UTC.timestamp();
++        for (seconds, zone, months, days) in [(hi, "+01:00", 1, 0), (lo, "-01:00", 0, -1)]
++        {
++            let key = ScalarValue::TimestampSecond(Some(seconds), Some(zone.into()));
++            let delta = ScalarValue::IntervalMonthDayNano(Some(
++                IntervalMonthDayNano::new(months, days, 0),
++            ));
++            assert!(range_offset_target(key, &delta, true).is_err());
++        }
++    }
++
+     #[test]
+     fn nested_range_peers_across_cloning_and_pruning() -> Result<()> {
+         use arrow::array::ListArray;

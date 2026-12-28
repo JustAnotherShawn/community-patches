@@ -1,0 +1,33 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index b7f8672..43300b6 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1689,7 +1689,10 @@ fn round_frame_offsets(
+     // representable values above 0.1). Bound the adjustment in terms of
+     // the input too. On a scale -8 key, 1.25 is only 0.0000000125 of a
+     // step, but changing it to zero admits every peer of the current row.
+-    let scale = decimal_scale(key_type).unwrap_or(0);
++    // A key step can exceed one whole unit. Cap the spacing used to
++    // interpret noise at one, independently of the actual frame spacing.
++    // Otherwise scale -8 can erase a real .125 or fail to clean up 1.5.
++    let scale = decimal_scale(key_type).unwrap_or(0).max(0);
+     // Two distinct doubles may both be exactly representable as singles.
+     // Keep their declared precision when comparing the ends of a frame.
+     let distinct_doubles = matches!(
+@@ -2888,6 +2891,16 @@ mod test {
+         assert!(matches!(end, Preceding(_)));
+         let (_, end) = coerce(&coarse_key, Preceding(b), Preceding(a))?;
+         assert!(matches!(end, Following(_)));
++        // A negative scale must not magnify the rounding tolerance.
++        let sparse = DataType::Decimal128(20, -8);
++        let far = ScalarValue::from(-9_999_999_990_000.0_f64);
++        let near = ScalarValue::from(-9_999_999_989_999.875_f64);
++        let (a, _) = coerce(&sparse, Following(near), Following(far))?;
++        assert!(matches!(a, Following(_)));
++        let noisy = ScalarValue::from(1.4999999999999987_f64);
++        let exact = ScalarValue::from("1.5");
++        let (_, end) = coerce(&sparse, Preceding(noisy), Preceding(exact))?;
++        assert!(matches!(end, Following(_)));
+         // Two calculations of the same offset are not in the wrong order
+         let same = [1.2 - 1.0, 0.2].map(ScalarValue::from);
+         for [far, near] in [[&same[0], &same[1]], [&same[1], &same[0]]] {

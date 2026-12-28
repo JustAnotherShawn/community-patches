@@ -1,0 +1,122 @@
+diff --git a/datafusion/core/src/physical_planner.rs b/datafusion/core/src/physical_planner.rs
+index ad96376..e8bd40f 100644
+--- a/datafusion/core/src/physical_planner.rs
++++ b/datafusion/core/src/physical_planner.rs
+@@ -2959,10 +2959,10 @@ fn is_identity_assignment(expr: &Expr, column_name: &str) -> bool {
+     }
+ }
+ 
+-/// Whether the interval `lhs` is at least as long as `rhs` from some dates.
++/// Whether the offsets could be ordered. Calendar bounds are conservative.
+ /// The order of the values does not tell, as they compare by their months, then
+ /// days, then nanoseconds: `59 DAY` is less than `1 MONTH`, `36 HOUR` than `1 DAY`.
+-fn can_interval_be_as_long(
++fn range_offsets_in_order(
+     lhs: &ScalarValue,
+     rhs: &ScalarValue,
+     key: Option<&DataType>,
+@@ -3004,8 +3004,18 @@ fn can_interval_be_as_long(
+         }
+         _ => None,
+     };
++    // Keep scalar ordering for other types and the keyless public check.
++    // With a temporal key, a larger first field proves nothing about
++    // the complete distance (for instance, 1 day vs 48 hours in UTC).
++    if !matches!(
++        key,
++        Some(DataType::Timestamp(..) | DataType::Date32 | DataType::Date64)
++    ) && lhs >= rhs
++    {
++        return true;
++    }
+     let (Some(lhs), Some(rhs)) = (parts(lhs), parts(rhs)) else {
+-        return false;
++        return lhs >= rhs;
+     };
+     const HOUR: i128 = 3_600_000_000_000;
+     let least = |lhs: i32, rhs: i32, hours: [i128; 2]| {
+@@ -3013,6 +3023,18 @@ fn can_interval_be_as_long(
+         (units * hours[0]).min(units * hours[1]) * HOUR
+     };
+     let elapsed = rhs.2 - lhs.2;
++    let gap =
++        least(lhs.0, rhs.0, [28 * 24, 31 * 24]) + least(lhs.1, rhs.1, [24, 24]) + elapsed;
++    // Clock changes can only widen the envelope. Dates and unzoned
++    // timestamps have a fixed 24-hour day.
++    if gap <= 0
++        || matches!(
++            key,
++            Some(DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64)
++        )
++    {
++        return gap <= 0;
++    }
+     // A named zone can skip a whole day (e.g. Apia, December 2011).
+     // Apply the offset spread once per distinct calendar operation, not
+     // once per day. Identical calendar parts cancel even across a gap.
+@@ -3026,10 +3048,7 @@ fn can_interval_be_as_long(
+         let leeway = (i128::from(different_months) + i128::from(different_days))
+             * i128::from(spread)
+             * 1_000_000_000;
+-        return least(lhs.0, rhs.0, [28 * 24, 31 * 24])
+-            + least(lhs.1, rhs.1, [24, 24])
+-            + elapsed
+-            <= leeway;
++        return gap <= leeway;
+     }
+     // Keep the existing type-independent planner check for other keys.
+     least(lhs.0, rhs.0, [28 * 23, 31 * 25]) + least(lhs.1, rhs.1, [23, 25]) + elapsed <= 0
+@@ -3050,12 +3069,10 @@ fn valid_frame_bounds(window_frame: &WindowFrame, key: Option<&DataType>) -> boo
+         | (WindowFrameBound::Following(_), WindowFrameBound::CurrentRow)
+         | (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_)) => false,
+         (WindowFrameBound::Preceding(lhs), WindowFrameBound::Preceding(rhs)) => {
+-            !rhs.is_null()
+-                && (lhs.is_null() || lhs >= rhs || can_interval_be_as_long(lhs, rhs, key))
++            !rhs.is_null() && (lhs.is_null() || range_offsets_in_order(lhs, rhs, key))
+         }
+         (WindowFrameBound::Following(lhs), WindowFrameBound::Following(rhs)) => {
+-            !lhs.is_null()
+-                && (rhs.is_null() || lhs <= rhs || can_interval_be_as_long(rhs, lhs, key))
++            !lhs.is_null() && (rhs.is_null() || range_offsets_in_order(rhs, lhs, key))
+         }
+         _ => true,
+     }
+@@ -4317,6 +4334,18 @@ mod tests {
+         assert!(!possible(day.clone(), two_days, &berlin));
+         assert!(!possible(hours(12), day.clone(), &berlin));
+         assert!(possible(hours(23), day.clone(), &berlin));
++        for fixed in [
++            key("UTC"),
++            DataType::Timestamp(TimeUnit::Millisecond, None),
++            DataType::Date32,
++            DataType::Date64,
++        ] {
++            assert!(!possible(day.clone(), hours(48), &fixed));
++            assert!(!possible(hours(23), day.clone(), &fixed));
++            assert!(possible(day.clone(), hours(24), &fixed));
++        }
++        // Pago Pago repeated a day in 1892.
++        assert!(possible(day.clone(), hours(48), &key("Pacific/Pago_Pago")));
+         let duration = |n| ScalarValue::DurationMillisecond(Some(n));
+         assert!(possible(duration(i64::MAX), day.clone(), &apia));
+         assert!(possible(hours(1), duration(3_600_000), &apia));
+diff --git a/datafusion/sqllogictest/test_files/window_calendar_frames.slt b/datafusion/sqllogictest/test_files/window_calendar_frames.slt
+index bf16bda..cb628d1 100644
+--- a/datafusion/sqllogictest/test_files/window_calendar_frames.slt
++++ b/datafusion/sqllogictest/test_files/window_calendar_frames.slt
+@@ -149,6 +149,15 @@ query error start bound .* cannot be larger than end bound
+ SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 day' PRECEDING AND INTERVAL '2 days' PRECEDING)
+ FROM (SELECT arrow_cast('2011-12-30T10:00:00Z', 'Timestamp(Second, Some("Europe/Berlin"))') AS ts);
+ 
++# A larger days field does not make one UTC day longer than 48 hours.
++query error start bound .* cannot be larger than end bound
++SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 day' PRECEDING AND INTERVAL '48 hours' PRECEDING)
++FROM (SELECT arrow_cast(0, 'Timestamp(Second, Some("UTC"))') AS ts);
++
++query error start bound .* cannot be larger than end bound
++SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '48 hours' FOLLOWING AND INTERVAL '1 day' FOLLOWING)
++FROM (SELECT arrow_cast(0, 'Timestamp(Second, None)') AS ts);
++
+ statement ok
+ DROP TABLE hours;
+ 

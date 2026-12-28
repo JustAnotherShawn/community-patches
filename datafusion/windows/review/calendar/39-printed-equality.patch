@@ -1,0 +1,75 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 6cf5ade..d123fed 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1794,13 +1794,34 @@ fn round_frame_offsets(
+                 };
+                 ScalarValue::from(format!("{v:.places$}"))
+             };
+-            let original = |value: &ScalarValue| match value {
++            // Accept a printed float, including harmless decimal padding.
++            // Parsing the other bound as a float would also identify distinct
++            // offsets such as 0.99999999999999999 and 1, losing a real row.
++            let printed = |other: &ScalarValue, text: String| {
++                let value = ScalarValue::from(text);
++                ordered_decimal_offsets(other, &value) == Some(true)
++                    && ordered_decimal_offsets(&value, other) == Some(true)
++            };
++            let original = |value: &ScalarValue, other: &ScalarValue| match value {
++                ScalarValue::Float32(Some(x))
++                    if !other.data_type().is_floating()
++                        && (printed(other, x.to_string())
++                            || printed(other, f64::from(*x).to_string())) =>
++                {
++                    other.clone()
++                }
++                ScalarValue::Float64(Some(x))
++                    if !other.data_type().is_floating()
++                        && printed(other, x.to_string()) =>
++                {
++                    other.clone()
++                }
+                 ScalarValue::Float16(Some(x)) => exact(x.to_f64()),
+                 ScalarValue::Float32(Some(x)) => exact(f64::from(*x)),
+                 ScalarValue::Float64(Some(x)) => exact(*x),
+                 _ => value.clone(),
+             };
+-            let (x, y) = (original(left), original(right));
++            let (x, y) = (original(left, right), original(right, left));
+             if (ordered_decimal_offsets(a, b) == Some(false)
+                 && ordered_decimal_offsets(&x, &y) == Some(true))
+                 || (ordered_decimal_offsets(b, a) == Some(false)
+@@ -2906,6 +2927,33 @@ mod test {
+                 coerce(&equal_key, Preceding(far.clone()), Preceding(near.clone()))?;
+             assert!(matches!(b, Following(_)));
+         }
++        // So are a float and the text that is printed for it, also as a decimal
++        for x in [1.6917548868519294_f64, 0.1 + 0.2, 1.1 - 1.0] {
++            let text = ScalarValue::from(x.to_string());
++            let decimal = text.cast_to(&DataType::Decimal128(38, 20))?;
++            for text in [text, decimal] {
++                let x = ScalarValue::from(x);
++                for [far, near] in [[&text, &x], [&x, &text]] {
++                    coerce(&equal_key, Preceding(far.clone()), Preceding(near.clone()))?;
++                }
++            }
++        }
++        let single = [ScalarValue::from(0.4268331_f32), "0.4268331".into()];
++        for [far, near] in [[&single[0], &single[1]], [&single[1], &single[0]]] {
++            coerce(&equal_key, Preceding(far.clone()), Preceding(near.clone()))?;
++        }
++        // The shorter text of a float and an exact decimal just below
++        // that float do not represent the same distance.
++        for (one, below) in [
++            (ScalarValue::from(1.0_f64), "0.99999999999999999"),
++            (ScalarValue::from(1.0_f32), "0.99999999"),
++        ] {
++            let exact = ScalarValue::Decimal128(Some(1), 6, 0);
++            assert_eq!(
++                coerce(&whole, Preceding(one), Preceding(below.into()))?,
++                (Preceding(exact.clone()), Preceding(exact))
++            );
++        }
+         // Adjacent binary32 values explicitly supplied as doubles still
+         // have an order, even if both are close to 10.2.
+         let coarse_key = DataType::Decimal128(20, -1);

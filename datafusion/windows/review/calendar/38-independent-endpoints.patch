@@ -1,0 +1,82 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 43300b6..6cf5ade 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1693,17 +1693,30 @@ fn round_frame_offsets(
+     // interpret noise at one, independently of the actual frame spacing.
+     // Otherwise scale -8 can erase a real .125 or fail to clean up 1.5.
+     let scale = decimal_scale(key_type).unwrap_or(0).max(0);
+-    // Two distinct doubles may both be exactly representable as singles.
+-    // Keep their declared precision when comparing the ends of a frame.
+-    let distinct_doubles = matches!(
+-        offsets,
+-        [Some(ScalarValue::Float64(Some(a))), Some(ScalarValue::Float64(Some(b)))] if a != b
+-    );
+     let decimal_text = |v: f64, low: f64, high: f64, digits: u32, decimals: i32| {
+         if v.fract() == 0.0 {
+             return ScalarValue::from(format!("{v:.0}"));
+         }
+         let unit = 10_f64.powi(scale.into());
++        // Interpret a widened single at a decimal key independently of
++        // the other endpoint. CURRENT ROW and zero FOLLOWING must agree.
++        // Keep the declared double precision inside gaps between keys.
++        let single = v as f32;
++        if digits == f64::DIGITS
++            && scale > 0
++            && f64::from(single) == v
++            && (v * unit - (v * unit).round()).abs() < 0.0005
++            && (f64::from(single.next_up()) - f64::from(single.next_down())) * unit
++                < 0.0005
++        {
++            let text = format!("{:.0}e-{scale}", v * unit);
++            if let Ok(x) = text.parse::<f64>()
++                && f64::from(x as f32) != x
++                && (x - v).abs() <= 1e-6 * v.abs()
++            {
++                return text.into();
++            }
++        }
+         if (high - low) * unit < 0.5 * 10_f64.powi(-decimals) {
+             let steps = v * unit;
+             let text = format!("{steps:.*}e{}", decimals as usize, -i16::from(scale));
+@@ -1712,14 +1725,8 @@ fn round_frame_offsets(
+             {
+                 // Cap the relative change at one part in 10^12 (10^6 for
+                 // Float32). This still covers cancellation such as
+-                // (0.1 + 100.1) - 100.1. A widened Float32 can carry
+-                // Float32 noise around a fraction such as 0.1. Do not use
+-                // that larger allowance to snap to an exact Float32 key.
+-                let single = digits == f32::DIGITS
+-                    || (!distinct_doubles
+-                        && f64::from(v as f32) == v
+-                        && f64::from(x as f32) != x);
+-                let limit = if single { 1e-6 } else { 1e-12 };
++                // (0.1 + 100.1) - 100.1.
++                let limit = if digits == f32::DIGITS { 1e-6 } else { 1e-12 };
+                 if (x - v).abs() <= limit * v.abs() {
+                     return text.into();
+                 }
+@@ -2841,6 +2848,23 @@ mod test {
+                 (Preceding(exact.clone()), Following(exact))
+             );
+         }
++        // The opposite end cannot change which member is exactly at
++        // the boundary, even when 0.29 was widened from a single.
++        for (input, digits, scale) in [(0.7_f32, 7, 1), (0.29_f32, 29, 2)] {
++            let key = DataType::Decimal128(20, scale);
++            let offset = ScalarValue::from(f64::from(input));
++            let exact = ScalarValue::Decimal128(Some(digits), 20, scale);
++            for other in [
++                CurrentRow,
++                Preceding(0.0_f64.into()),
++                Following(0.0_f64.into()),
++            ] {
++                let (start, _) = coerce(&key, Preceding(offset.clone()), other.clone())?;
++                let (_, end) = coerce(&key, other, Following(offset.clone()))?;
++                assert_eq!(start, Preceding(exact.clone()));
++                assert_eq!(end, Following(exact.clone()));
++            }
++        }
+         // A positive offset smaller than the key spacing still excludes
+         // peers at the near end. Exact values just above one exclude 1.
+         for (scale, value, up) in [

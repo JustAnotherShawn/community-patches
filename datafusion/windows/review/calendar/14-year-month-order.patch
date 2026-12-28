@@ -1,0 +1,24 @@
+diff --git a/datafusion/core/src/physical_planner.rs b/datafusion/core/src/physical_planner.rs
+index 27baa98..3d384fd 100644
+--- a/datafusion/core/src/physical_planner.rs
++++ b/datafusion/core/src/physical_planner.rs
+@@ -2963,6 +2963,7 @@ fn is_identity_assignment(expr: &Expr, column_name: &str) -> bool {
+ /// days, then nanoseconds: `59 DAY` is less than `1 MONTH`, `36 HOUR` than `1 DAY`.
+ fn can_interval_be_as_long(lhs: &ScalarValue, rhs: &ScalarValue) -> bool {
+     let parts = |value: &ScalarValue| match value {
++        ScalarValue::IntervalYearMonth(Some(months)) => Some((*months, 0, 0)),
+         ScalarValue::IntervalMonthDayNano(Some(v)) => {
+             Some((v.months, v.days, v.nanoseconds))
+         }
+@@ -4220,6 +4221,11 @@ mod tests {
+         check(day_time(59, 0), interval((1, 0, 0)), true);
+         check(interval((0, 0, 36)), day_time(1, 0), true);
+         check(interval((0, 0, 12)), day_time(1, 0), false);
++        let month = ScalarValue::IntervalYearMonth(Some(1));
++        check(day_time(32, 0), month.clone(), true);
++        check(month.clone(), day_time(30, 0), true);
++        check(month.clone(), interval((1, 0, 0)), true);
++        check(day_time(5, 0), month, false);
+     }
+ 
+     fn make_session_state() -> SessionState {

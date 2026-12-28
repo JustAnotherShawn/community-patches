@@ -1,0 +1,3 @@
+@stream s 1 1 x ASC NULLS LAST | SELECT i, arrow_cast(u,'Timestamp(Second, Some("-01:00"))') x FROM (VALUES (1,-8334601228800),(2,-8334601228799)) t(i,u) ORDER BY i
+;;
+SELECT i, count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW) n FROM s

@@ -1,0 +1,96 @@
+diff --git a/datafusion/ffi/integration-tests/tests/cases/udaf.rs b/datafusion/ffi/integration-tests/tests/cases/udaf.rs
+index 6e3e8c9..525482c 100644
+--- a/datafusion/ffi/integration-tests/tests/cases/udaf.rs
++++ b/datafusion/ffi/integration-tests/tests/cases/udaf.rs
+@@ -50,6 +50,75 @@ mod tests {
+         Ok(())
+     }
+ 
++    // Use the loaded library so the returned accumulator crosses the FFI
++    // boundary too. A local UDAF with a changed marker cannot check that.
++    #[test]
++    fn test_reexported_window_callbacks() -> Result<()> {
++        use arrow::datatypes::{DataType, Field, Schema};
++        use datafusion::logical_expr::function::AccumulatorArgs;
++        use datafusion::physical_plan::expressions::col as physical_col;
++        use datafusion_common::ScalarValue;
++        use datafusion_ffi::udaf::{FFI_AggregateUDF, ForeignAggregateUDF};
++
++        fn reexport(source: FFI_AggregateUDF) -> AggregateUDF {
++            let owner = (source.library_marker_id)();
++            assert_ne!(owner, datafusion_ffi::get_library_marker_id());
++            let imported = AggregateUDF::new_from_shared_impl((&source).into());
++            drop(source);
++            let exported = FFI_AggregateUDF::from(Arc::new(imported));
++            assert_eq!((exported.library_marker_id)(), owner);
++            let inner: Arc<dyn AggregateUDFImpl> = (&exported).into();
++            assert!(inner.is::<ForeignAggregateUDF>());
++            AggregateUDF::new_from_shared_impl(inner)
++        }
++
++        let module = get_module()?;
++        let sum = reexport((module.create_sum_udaf)());
++        let stddev = reexport((module.create_stddev_udaf)());
++        let field = Arc::new(Field::new("x", DataType::Float64, true));
++        let schema = Schema::new(vec![Arc::clone(&field)]);
++        let args = AccumulatorArgs {
++            return_field: Arc::clone(&field),
++            schema: &schema,
++            expr_fields: &[field],
++            ignore_nulls: false,
++            order_bys: &[],
++            is_reversed: false,
++            name: "sum",
++            is_distinct: false,
++            exprs: &[physical_col("x", &schema)?],
++        };
++        assert_eq!(
++            sum.default_value(&DataType::Float64)?,
++            ScalarValue::Float64(None)
++        );
++        let mut running = sum.create_expanding_accumulator(args.clone(), false)?;
++        running.update_batch(&[Arc::new(Float64Array::from(vec![1., 1e20]))])?;
++        running.update_batch(&[Arc::new(Float64Array::from(vec![-1e20]))])?;
++        assert_eq!(running.evaluate()?, ScalarValue::Float64(Some(1.)));
++
++        // STDDEV needs an additional accumulator for the observer's state.
++        // Unlike SUM, it cannot supply its state if needs_state gets lost.
++        let mut observed = stddev.create_expanding_accumulator(
++            AccumulatorArgs {
++                name: "stddev",
++                ..args
++            },
++            true,
++        )?;
++        observed.update_batch(&[Arc::new(Float64Array::from(vec![1., 2., 3.]))])?;
++        assert_eq!(observed.evaluate()?, ScalarValue::Float64(Some(1.)));
++        assert_eq!(
++            observed.state()?,
++            vec![
++                ScalarValue::UInt64(Some(3)),
++                ScalarValue::Float64(Some(2.)),
++                ScalarValue::Float64(Some(2.)),
++            ]
++        );
++        Ok(())
++    }
++
+     #[test]
+     fn test_supports_null_handling_clause() -> Result<()> {
+         let module = get_module()?;
+diff --git a/datafusion/ffi/src/udaf/mod.rs b/datafusion/ffi/src/udaf/mod.rs
+index 73ecb20..be5bef5 100644
+--- a/datafusion/ffi/src/udaf/mod.rs
++++ b/datafusion/ffi/src/udaf/mod.rs
+@@ -1042,6 +1042,11 @@ mod tests {
+                  ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) FROM t ORDER BY column1",
+                 [0, 1],
+             ),
++            (
++                "SELECT count(column1) OVER (ORDER BY column1 \
++                 ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING) FROM t ORDER BY column1",
++                [1, 0],
++            ),
+             (
+                 "SELECT (SELECT count(b.column1) FROM t b \
+                  WHERE b.column1 = a.column1 + 1) FROM t a ORDER BY a.column1",

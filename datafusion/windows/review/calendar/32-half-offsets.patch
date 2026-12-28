@@ -1,0 +1,31 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 7a37236..fd0f98d 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1733,6 +1733,11 @@ fn round_frame_offsets(
+     let offsets = if key_type.is_decimal() {
+         decimal_offsets = offsets.clone().map(|offset| {
+             offset.map(|offset| match offset {
++                // Every finite binary16 value is a multiple of 2^-24.
++                // Preserve it until the frame endpoints are rounded inward.
++                ScalarValue::Float16(Some(v)) if v.is_finite() => {
++                    format!("{:.24}", v.to_f64()).into()
++                }
+                 ScalarValue::Float32(Some(v)) if v.is_finite() => decimal_text(
+                     v.into(),
+                     v.next_down().into(),
+@@ -2797,6 +2802,14 @@ mod test {
+             let (_, end) = coerce(&key, Preceding(ScalarValue::Null), Preceding(value))?;
+             assert_eq!(end, Preceding(ScalarValue::Decimal128(Some(up), 20, scale)));
+         }
++        {
++            use arrow::datatypes::{ArrowPrimitiveType, Float16Type};
++            type Half = <Float16Type as ArrowPrimitiveType>::Native;
++            let key = DataType::Decimal128(20, -2);
++            let value = ScalarValue::Float16(Some(Half::from_f32(1.25)));
++            let (_, end) = coerce(&key, Preceding(ScalarValue::Null), Preceding(value))?;
++            assert_eq!(end, Preceding(ScalarValue::Decimal128(Some(1), 20, -2)));
++        }
+         // Two calculations of the same offset are not in the wrong order
+         let same = [1.2 - 1.0, 0.2].map(ScalarValue::from);
+         for [far, near] in [[&same[0], &same[1]], [&same[1], &same[0]]] {

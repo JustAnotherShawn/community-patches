@@ -1,0 +1,9 @@
+[package]
+name = "df-first-window-probe"
+version = "0.0.1"
+edition = "2021"
+publish = false
+[dependencies]
+datafusion = {version="=13.0.0",default-features=false}
+tokio = { version="1", features=["rt","macros"] }
+chrono = "=0.4.31"

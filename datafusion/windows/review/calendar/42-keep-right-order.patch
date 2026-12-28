@@ -1,0 +1,128 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 3cf4914..4805b5e 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1778,10 +1778,12 @@ fn round_frame_offsets(
+         // values actually cross, use the unshortened pair for both bounds.
+         if let [Some(a), Some(b)] = &decimal_offsets
+             && a != b
+-            && matches!(
+-                (&frame.start_bound, &frame.end_bound),
+-                (Preceding(_), Preceding(_)) | (Following(_), Following(_))
+-            )
++            && let (far, near) = match (&frame.start_bound, &frame.end_bound) {
++                (Preceding(_), Preceding(_)) => (0, 1),
++                (Following(_), Following(_)) => (1, 0),
++                _ => (0, 0),
++            }
++            && far != near
+             && let [Some(left), Some(right)] = offsets
+             && (left.data_type().is_floating() || right.data_type().is_floating())
+         {
+@@ -1798,40 +1800,36 @@ fn round_frame_offsets(
+                 };
+                 ScalarValue::from(format!("{v:.places$}"))
+             };
+-            // Accept a printed float, including harmless decimal padding.
+-            // Parsing the other bound as a float would also identify distinct
+-            // offsets such as 0.99999999999999999 and 1, losing a real row.
+-            let printed = |other: &ScalarValue, text: String| {
+-                let value = ScalarValue::from(text);
+-                ordered_decimal_offsets(other, &value) == Some(true)
+-                    && ordered_decimal_offsets(&value, other) == Some(true)
+-            };
+-            let original = |value: &ScalarValue, other: &ScalarValue| match value {
+-                ScalarValue::Float32(Some(x))
+-                    if !other.data_type().is_floating()
+-                        && (printed(other, x.to_string())
+-                            || printed(other, f64::from(*x).to_string())) =>
+-                {
+-                    other.clone()
+-                }
+-                ScalarValue::Float64(Some(x))
+-                    if !other.data_type().is_floating()
+-                        && printed(other, x.to_string()) =>
+-                {
+-                    other.clone()
+-                }
+-                ScalarValue::Float16(Some(x)) => exact(x.to_f64()),
+-                ScalarValue::Float32(Some(x)) => exact(f64::from(*x)),
+-                ScalarValue::Float64(Some(x)) => exact(*x),
++            // Next to text or a decimal, a float can stand for its exact value or
++            // for the text that is printed for it, a little above or below that
++            // value. Two floats are compared by their exact values.
++            let read = |value: &ScalarValue, reading| match (value, reading) {
++                (ScalarValue::Float16(Some(x)), _) => exact(x.to_f64()),
++                (ScalarValue::Float32(Some(x)), 0) => exact(f64::from(*x)),
++                (ScalarValue::Float32(Some(x)), 1) => f64::from(*x).to_string().into(),
++                (ScalarValue::Float32(Some(x)), _) => x.to_string().into(),
++                (ScalarValue::Float64(Some(x)), 0) => exact(*x),
++                (ScalarValue::Float64(Some(x)), _) => x.to_string().into(),
+                 _ => value.clone(),
+             };
+-            let (x, y) = (original(left, right), original(right, left));
+-            if (ordered_decimal_offsets(a, b) == Some(false)
+-                && ordered_decimal_offsets(&x, &y) == Some(true))
+-                || (ordered_decimal_offsets(b, a) == Some(false)
+-                    && ordered_decimal_offsets(&y, &x) == Some(true))
+-            {
+-                decimal_offsets = [Some(x), Some(y)];
++            let is_reversed = |pair: [&ScalarValue; 2]| {
++                ordered_decimal_offsets(pair[far], pair[near]) == Some(false)
++            };
++            // The frame is in the wrong order only if every reading says so. Do
++            // not touch one that is right already, or whose ends are equal now:
++            // it would lose a key that is exactly at one end.
++            let floats = [left, right].iter().all(|v| v.data_type().is_floating());
++            let readings = [0, 1, 2].map(|reading| {
++                let reading = if floats { 0 } else { reading };
++                [left, right].map(|value| read(value, reading))
++            });
++            let right_order = readings.iter().find(|pair| !is_reversed(pair.each_ref()));
++            if is_reversed([a, b]) {
++                if let Some(pair) = right_order {
++                    decimal_offsets = pair.clone().map(Some);
++                }
++            } else if is_reversed([b, a]) && right_order.is_none() {
++                decimal_offsets = readings[0].clone().map(Some);
+             }
+         }
+         &decimal_offsets
+@@ -2946,6 +2944,37 @@ mod test {
+         for [far, near] in [[&single[0], &single[1]], [&single[1], &single[0]]] {
+             coerce(&equal_key, Preceding(far.clone()), Preceding(near.clone()))?;
+         }
++        // Other text that reads as the float is not the same offset. The key at
++        // exactly 0.1 or 1 stays in the frame, and the wrong order is refused.
++        let tenth = ScalarValue::Decimal128(Some(1), 20, 1);
++        let fifth = ScalarValue::Decimal128(Some(2), 20, 1);
++        let one = ScalarValue::Decimal128(Some(10), 20, 1);
++        for (float, text, key) in [
++            (0.1_f64.into(), "0.10000000000000001", &tenth),
++            (
++                0.1_f64.into(),
++                "0.1000000000000000055511151231257827",
++                &tenth,
++            ),
++            (0.2_f64.into(), "0.20000000000000001", &fifth),
++            (0.1_f32.into(), "0.10000000149011612", &tenth),
++            (1.0_f64.into(), "1.00000000000000001", &one),
++            (1.0_f32.into(), "1.00000001", &one),
++        ] {
++            let float: ScalarValue = float;
++            let (start, end) =
++                coerce(&equal_key, Preceding(text.into()), Preceding(float.clone()))?;
++            assert_eq!(
++                (start, end),
++                (Preceding(key.clone()), Preceding(key.clone()))
++            );
++            let (start, end) =
++                coerce(&equal_key, Following(float), Following(text.into()))?;
++            assert_eq!(
++                (start, end),
++                (Following(key.clone()), Following(key.clone()))
++            );
++        }
+         // The shorter text of a float and an exact decimal just below
+         // that float do not represent the same distance.
+         for (one, below) in [

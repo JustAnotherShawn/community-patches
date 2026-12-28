@@ -1,0 +1,461 @@
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -580,6 +580,37 @@
+     (first_day(target) + day_of_month).min(last) - 719_468
+ }
+ 
++/// The value of an integer that is not NULL. The sum or difference of two of
++/// these always fits an i128.
++fn integer_value(value: &ScalarValue) -> Option<i128> {
++    match value {
++        ScalarValue::Int8(v) => v.map(i128::from),
++        ScalarValue::Int16(v) => v.map(i128::from),
++        ScalarValue::Int32(v) => v.map(i128::from),
++        ScalarValue::Int64(v) => v.map(i128::from),
++        ScalarValue::UInt8(v) => v.map(i128::from),
++        ScalarValue::UInt16(v) => v.map(i128::from),
++        ScalarValue::UInt32(v) => v.map(i128::from),
++        ScalarValue::UInt64(v) => v.map(i128::from),
++        _ => None,
++    }
++}
++
++/// The integer `value` as `data_type`, or None if it does not fit
++fn integer_scalar(value: i128, data_type: &DataType) -> Option<ScalarValue> {
++    Some(match data_type {
++        DataType::Int8 => ScalarValue::from(i8::try_from(value).ok()?),
++        DataType::Int16 => ScalarValue::from(i16::try_from(value).ok()?),
++        DataType::Int32 => ScalarValue::from(i32::try_from(value).ok()?),
++        DataType::Int64 => ScalarValue::from(i64::try_from(value).ok()?),
++        DataType::UInt8 => ScalarValue::from(u8::try_from(value).ok()?),
++        DataType::UInt16 => ScalarValue::from(u16::try_from(value).ok()?),
++        DataType::UInt32 => ScalarValue::from(u32::try_from(value).ok()?),
++        DataType::UInt64 => ScalarValue::from(u64::try_from(value).ok()?),
++        _ => return None,
++    })
++}
++
+ /// Return the target of a finite RANGE offset, or None for an insertion
+ /// point beyond all non-null keys. The streaming completion check and the
+ /// frame search must agree on both the target and overflow behaviour.
+@@ -593,6 +624,17 @@
+         key = inner;
+     }
+     if !key.is_null() {
++        // Offsets can have another integer type than the key: the planner keeps
++        // an offset that is too large for the key type in a wider type, and
++        // Substrait plans always use UInt64. Arrow only adds equal types.
++        if let (Some(from), Some(by)) = (integer_value(key), integer_value(delta)) {
++            let target = if add { from + by } else { from - by };
++            let Some(target) = integer_scalar(target, &key.data_type()) else {
++                return Ok(None);
++            };
++            *key = target;
++            return Ok(Some(value));
++        }
+         match if add {
+             key.add_checked(delta)
+         } else {
+@@ -1414,6 +1456,51 @@
+     }
+ 
+     #[test]
++    fn range_offset_wider_than_the_key_type() -> Result<()> {
++        use ScalarValue::*;
++
++        for (key, delta, add, expected) in [
++            (
++                Int8(Some(120)),
++                Int64(Some(200)),
++                false,
++                Some(Int8(Some(-80))),
++            ),
++            (
++                Int8(Some(-120)),
++                Int64(Some(200)),
++                true,
++                Some(Int8(Some(80))),
++            ),
++            (Int8(Some(-120)), Int64(Some(200)), false, None),
++            (Int8(Some(120)), Int64(Some(i64::MAX)), true, None),
++            (Int32(Some(-1)), Int64(Some(i64::MAX)), false, None),
++            (UInt8(Some(255)), UInt64(Some(300)), false, None),
++            (UInt32(Some(1)), UInt64(Some(u64::MAX)), true, None),
++            // Substrait plans use UInt64 offsets for every key type
++            (
++                Int64(Some(-5)),
++                UInt64(Some(3)),
++                true,
++                Some(Int64(Some(-2))),
++            ),
++            (Int64(Some(-5)), UInt64(Some(u64::MAX)), false, None),
++            (Int64(Some(-5)), UInt64(Some(u64::MAX)), true, None),
++            (Int16(Some(-5)), UInt64(Some(5)), true, Some(Int16(Some(0)))),
++            // NULL keys have no target, so only their peers are in the frame
++            (Int8(None), Int64(Some(200)), false, Some(Int8(None))),
++        ] {
++            let target = range_offset_target(key.clone(), &delta, add)?;
++            assert_eq!(target, expected, "{key} {delta} {add}");
++            // The same offset for a dictionary column
++            let wrap = |v| Dictionary(Box::new(DataType::Int32), Box::new(v));
++            let target = range_offset_target(wrap(key), &delta, add)?;
++            assert_eq!(target, expected.map(wrap));
++        }
++        Ok(())
++    }
++
++    #[test]
+     fn start_after_end_is_an_empty_frame() -> Result<()> {
+         use arrow::array::Date32Array;
+         use arrow::datatypes::IntervalMonthDayNano;
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -12,7 +12,10 @@
+ use crate::analyzer::AnalyzerRule;
+ use crate::utils::{NamePreserver, merge_into_schema};
+ 
+-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
++use arrow::datatypes::{
++    DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION,
++    DECIMAL256_MAX_PRECISION, DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit,
++};
+ use arrow::temporal_conversions::SECONDS_IN_DAY;
+ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+ use datafusion_common::config::ConfigOptions;
+@@ -1346,10 +1349,14 @@
+             if s.is_null() {
+                 // Coerce `Null` values:
+                 ScalarValue::try_from(target_type)
++            } else if (target_type.is_floating() || target_type.is_decimal())
++                && s.data_type().is_numeric()
++            {
++                // We convert `sqlparser` outputs to `Utf8`, but other plans have
++                // typed offsets. In Substrait plans they are always integers.
++                s.cast_to(target_type)
+             } else {
+-                // Values except `Utf8`/`Null` variants already have the right type
+-                // (casted before) since we convert `sqlparser` outputs to `Utf8`
+-                // for all possible cases. Therefore, we return a clone here.
++                // The arithmetic of RANGE frames accepts any mix of integer types
+                 Ok(s.clone())
+             }
+         }
+@@ -1360,8 +1367,11 @@
+ /// If the coercion is successful, we return an `Ok` value with the result.
+ /// If the coercion fails because `target_type` is not wide enough (i.e. we
+ /// can not coerce to `target_type`, but we can to a wider type in the same
+-/// family), we return a `Null` value of this type to signal this situation.
+-/// Downstream code uses this signal to treat these values as *unbounded*.
++/// family), we return the value in the wider type.
++///
++/// Such an offset is not the same as an unbounded one. 200 does not fit `Int8`,
++/// but `200 PRECEDING` the key 120 is -80, which excludes some `Int8` keys, and
++/// unlike an unbounded frame it never mixes NULL keys with other keys.
+ fn coerce_scalar_range_aware(
+     target_type: &DataType,
+     value: &ScalarValue,
+@@ -1369,16 +1379,40 @@
+     coerce_scalar(target_type, value).or_else(|err| {
+         // If type coercion fails, check if the largest type in family works:
+         if let Some(largest_type) = get_widest_type_in_family(target_type) {
+-            coerce_scalar(largest_type, value).map_or_else(
+-                |_| exec_err!("Cannot cast {value} to {target_type}"),
+-                |_| ScalarValue::try_from(target_type),
+-            )
++            coerce_scalar(largest_type, value)
++                .or_else(|_| exec_err!("Cannot cast {value} to {target_type}"))
++        } else if let Some(widest) = widest_decimal_with_same_scale(target_type)
++            && (value.data_type().is_integer() || value.data_type() == widest)
++        {
++            // Decimals of the same scale can be added and compared. The value
++            // already has this type if the plan is analyzed again.
++            value.cast_to(&widest)
+         } else {
+             Err(err)
+         }
+     })
+ }
+ 
++/// Returns the type with the same scale and width as the decimal `given_type`
++/// that has the most digits, or `None` for other types.
++fn widest_decimal_with_same_scale(given_type: &DataType) -> Option<DataType> {
++    match *given_type {
++        DataType::Decimal32(_, s) => {
++            Some(DataType::Decimal32(DECIMAL32_MAX_PRECISION, s))
++        }
++        DataType::Decimal64(_, s) => {
++            Some(DataType::Decimal64(DECIMAL64_MAX_PRECISION, s))
++        }
++        DataType::Decimal128(_, s) => {
++            Some(DataType::Decimal128(DECIMAL128_MAX_PRECISION, s))
++        }
++        DataType::Decimal256(_, s) => {
++            Some(DataType::Decimal256(DECIMAL256_MAX_PRECISION, s))
++        }
++        _ => None,
++    }
++}
++
+ /// This function returns the widest type in the family of `given_type`.
+ /// If the given type is already the widest type, it returns `None`.
+ /// For example, if `given_type` is `Int8`, it returns `Int64`.
+@@ -1491,6 +1525,77 @@
+     Ok(())
+ }
+ 
++/// Give both offsets of a RANGE frame the same integer type if one does not have
++/// the type of the key. It can be too large for that type, and frames that do not
++/// come from SQL can have offsets of any integer types. The planner compares the
++/// offsets of `200 PRECEDING AND 100 PRECEDING`, which needs equal types.
++fn unify_frame_offsets(
++    frame: &mut WindowFrame,
++    key: &Expr,
++    key_type: &DataType,
++    schema: &DFSchema,
++) -> Result<()> {
++    use WindowFrameBound::{CurrentRow, Following, Preceding};
++
++    if frame.units != WindowFrameUnits::Range || !key_type.is_integer() {
++        return Ok(());
++    }
++    let mut offsets =
++        [&mut frame.start_bound, &mut frame.end_bound].map(|bound| match bound {
++            Preceding(v) | Following(v) => Some(v),
++            CurrentRow => None,
++        });
++    let types = offsets.iter().flatten().map(|v| v.data_type());
++    let types = types.collect::<Vec<_>>();
++    if types.iter().all(|t| t == key_type) || !types.iter().all(|t| t.is_integer()) {
++        return Ok(());
++    }
++    let widest_type = if types.iter().any(|t| t.is_unsigned_integer()) {
++        &DataType::UInt64
++    } else {
++        &DataType::Int64
++    };
++    for offset in offsets.iter_mut().flatten() {
++        **offset = offset.cast_to(widest_type)?;
++    }
++
++    // The planner refuses `300 PRECEDING AND 400 PRECEDING`. It would accept
++    // `UNBOUNDED PRECEDING AND 400 PRECEDING`, so keep such offsets.
++    if let (Preceding(far), Preceding(near)) | (Following(near), Following(far)) =
++        (&frame.start_bound, &frame.end_bound)
++        && far < near
++    {
++        return Ok(());
++    }
++
++    // An offset that reaches from the first to the last value of the key type
++    // only differs from an unbounded one by its NULL keys. Without those, keep
++    // the unbounded frame, which also works for functions that can not slide.
++    // The values of a dictionary can be NULL if the column is not nullable.
++    let reach = match key_type {
++        DataType::Int8 | DataType::UInt8 => u64::from(u8::MAX),
++        DataType::Int16 | DataType::UInt16 => u64::from(u16::MAX),
++        DataType::Int32 | DataType::UInt32 => u64::from(u32::MAX),
++        _ => return Ok(()),
++    };
++    if key.nullable(schema)? || key.get_type(schema)? != *key_type {
++        return Ok(());
++    }
++    let reach = ScalarValue::from(reach).cast_to(widest_type)?;
++    let unbounded = ScalarValue::try_from(widest_type)?;
++    if let Preceding(offset) = &mut frame.start_bound
++        && *offset >= reach
++    {
++        *offset = unbounded.clone();
++    }
++    if let Following(offset) = &mut frame.end_bound
++        && *offset >= reach
++    {
++        *offset = unbounded;
++    }
++    Ok(())
++}
++
+ // Coerces the given `window_frame` to use appropriate natural types.
+ // For example, ROWS and GROUPS frames use `UInt64` during calculations.
+ fn coerce_window_frame(
+@@ -1551,6 +1656,9 @@
+     window_frame.start_bound =
+         coerce_frame_bound(&target_type, window_frame.start_bound)?;
+     window_frame.end_bound = coerce_frame_bound(&target_type, window_frame.end_bound)?;
++    if let Some(key) = expressions.first() {
++        unify_frame_offsets(&mut window_frame, &key.expr, &target_type, schema)?;
++    }
+     Ok(window_frame)
+ }
+ 
+@@ -2013,7 +2121,126 @@
+         Volatility, cast, col, create_udaf, grouping_set, is_true, lit, placeholder,
+     };
+     use datafusion_functions_aggregate::average::AvgAccumulator;
++
++    #[test]
++    fn window_offset_wider_than_the_key_type() -> Result<()> {
++        let offset = |v: &str| ScalarValue::from(v);
++        for (key, value, expected) in [
++            (DataType::Int8, "100", ScalarValue::from(100_i8)),
++            (DataType::Int8, "200", ScalarValue::from(200_i64)),
++            (DataType::UInt8, "300", ScalarValue::from(300_u64)),
++            (DataType::Int64, "200", ScalarValue::from(200_i64)),
++        ] {
++            let coerced = super::coerce_scalar_range_aware(&key, &offset(value))?;
++            assert_eq!(coerced, expected);
++        }
++        for (key, value) in [
++            (DataType::Int8, "9223372036854775808"),
++            (DataType::Int8, "abc"),
++            (DataType::Int64, "9223372036854775808"),
++        ] {
++            assert!(super::coerce_scalar_range_aware(&key, &offset(value)).is_err());
++        }
++        Ok(())
++    }
+ 
++    #[test]
++    fn typed_window_frame_offsets() -> Result<()> {
++        let three = ScalarValue::UInt64(Some(3));
++        for (key, expected) in [
++            (DataType::Int64, three.clone()),
++            (DataType::UInt64, three.clone()),
++            (DataType::Float32, ScalarValue::from(3.0_f32)),
++            (DataType::Float64, ScalarValue::from(3.0_f64)),
++            (
++                DataType::Decimal128(10, 2),
++                ScalarValue::Decimal128(Some(300), 10, 2),
++            ),
++        ] {
++            assert_eq!(super::coerce_scalar_range_aware(&key, &three)?, expected);
++        }
++        // 1000 does not fit the key, but 99.99 - 1000 is a finite distance
++        let coerce = super::coerce_scalar_range_aware;
++        let thousand = ScalarValue::UInt64(Some(1000));
++        let wide = ScalarValue::Decimal128(Some(100_000), 38, 2);
++        let key = DataType::Decimal128(4, 2);
++        assert_eq!(coerce(&key, &thousand)?, wide);
++        assert_eq!(coerce(&key, &wide)?, wide);
++        assert!(coerce(&key, &ScalarValue::from("1000")).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn window_frame_offsets_wider_than_the_key_type() -> Result<()> {
++        use WindowFrameBound::{CurrentRow, Following, Preceding};
++        use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
++
++        let int8 = DataType::Int8;
++        let dictionary =
++            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int8));
++        let coerce = |key: &DataType, nullable, start, end| {
++            let field = Field::new("a", key.clone(), nullable);
++            let schema = DFSchema::try_from(Schema::new(vec![field]))?;
++            let frame = WindowFrame::new_bounds(WindowFrameUnits::Range, start, end);
++            let order_by = [col("a").sort(true, false)];
++            super::coerce_window_frame(frame, &schema, &order_by)
++                .map(|frame| (frame.start_bound, frame.end_bound))
++        };
++        let sql = |v: &str| ScalarValue::from(v);
++        let narrow = |v: i8| ScalarValue::from(v);
++        let wide = |v: i64| ScalarValue::from(v);
++        let unbounded = ScalarValue::Int64(None);
++
++        // Both offsets get the type that the larger one needs
++        for (start, end, expected) in [
++            ("100", "50", (Preceding(narrow(100)), Preceding(narrow(50)))),
++            ("200", "50", (Preceding(wide(200)), Preceding(wide(50)))),
++            ("300", "200", (Preceding(wide(300)), Preceding(wide(200)))),
++        ] {
++            let (start, end) = (Preceding(sql(start)), Preceding(sql(end)));
++            assert_eq!(coerce(&int8, true, start, end)?, expected);
++        }
++
++        // From -128, 255 reaches 127. Only a key that is never NULL can use an
++        // unbounded frame for that.
++        let reaches_all = |key: &DataType, nullable| {
++            coerce(key, nullable, Preceding(sql("255")), Following(sql("256")))
++        };
++        let offsets = (Preceding(wide(255)), Following(wide(256)));
++        assert_eq!(reaches_all(&int8, true)?, offsets);
++        assert_eq!(reaches_all(&dictionary, false)?, offsets);
++        let all = (Preceding(unbounded.clone()), Following(unbounded));
++        assert_eq!(reaches_all(&int8, false)?, all);
++        assert_eq!(
++            coerce(&int8, false, Preceding(sql("254")), CurrentRow)?,
++            (Preceding(wide(254)), CurrentRow)
++        );
++        // An end before every key is not unbounded, but an empty frame
++        assert_eq!(
++            coerce(&int8, false, Preceding(sql("400")), Preceding(sql("300")))?,
++            (Preceding(ScalarValue::Int64(None)), Preceding(wide(300)))
++        );
++        // The planner has to see that these are in the wrong order
++        assert_eq!(
++            coerce(&int8, false, Preceding(sql("300")), Preceding(sql("400")))?,
++            (Preceding(wide(300)), Preceding(wide(400)))
++        );
++        assert_eq!(
++            coerce(&int8, false, Following(sql("400")), Following(sql("300")))?,
++            (Following(wide(400)), Following(wide(300)))
++        );
++        // Frames that do not come from SQL can have any two integer types
++        let unsigned = |v: u64| ScalarValue::from(v);
++        for key in [&int8, &DataType::Int64, &DataType::UInt64] {
++            let (start, end) = (ScalarValue::from(200_i32), ScalarValue::from(50_u16));
++            assert_eq!(
++                coerce(key, true, Preceding(start), Preceding(end))?,
++                (Preceding(unsigned(200)), Preceding(unsigned(50)))
++            );
++        }
++        Ok(())
++    }
++
+     fn coerce_case_expression(
+         case: Case,
+         schema: &DFSchema,
+--- a/datafusion/substrait/tests/cases/roundtrip_logical_plan.rs
++++ b/datafusion/substrait/tests/cases/roundtrip_logical_plan.rs
+@@ -2228,6 +2228,42 @@
+         "SELECT count(DISTINCT a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM data;",
+     )
+     .await
++}
++
++/// Substrait plans do not say which type an offset has. It is read as `UInt64`,
++/// which must also work for other key types.
++#[tokio::test]
++async fn window_range_offsets_of_other_types() -> Result<()> {
++    use datafusion::arrow::array::AsArray;
++    use datafusion::arrow::datatypes::Int64Type;
++
++    for key_type in ["Int8", "Int64", "Dictionary(Int8, Int16)"] {
++        let ctx = SessionContext::new();
++        ctx.sql(&format!(
++            "CREATE TABLE t AS SELECT arrow_cast(column1, '{key_type}') AS k \
++             FROM (VALUES (-5), (-3), (-2), (0), (100)) AS v"
++        ))
++        .await?
++        .collect()
++        .await?;
++        for (offset, expected) in [(3, [1, 2, 3, 3, 1]), (1000, [1, 2, 3, 4, 5])] {
++            let sql = format!(
++                "SELECT count(1) OVER (ORDER BY k \
++                 RANGE BETWEEN {offset} PRECEDING AND CURRENT ROW) AS n FROM t"
++            );
++            let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
++            let proto = to_substrait_plan(&plan, &ctx.state())?;
++            let plan = from_substrait_plan(&ctx.state(), &proto).await?;
++            let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
++            let counts = batches
++                .iter()
++                .flat_map(|batch| batch.column(0).as_primitive::<Int64Type>().values())
++                .copied()
++                .collect::<Vec<_>>();
++            assert_eq!(counts, expected, "{key_type} {offset} PRECEDING");
++        }
++    }
++    Ok(())
+ }
+ 
+ #[tokio::test]

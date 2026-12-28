@@ -1,0 +1,326 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 763e636..602f02e 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1666,36 +1666,13 @@ fn round_frame_offsets(
+     while let DataType::Dictionary(_, value_type) = key_type {
+         key_type = value_type;
+     }
+-    // Two same-side bounds can cross only after directed rounding.
+-    // Distinguish that case from a frame written in reverse.
+-    let ordered = match (&frame.start_bound, &frame.end_bound) {
+-        (Preceding(far), Preceding(near)) | (Following(near), Following(far))
+-            if !far.is_null() && !near.is_null() =>
+-        {
+-            offsets[0] == offsets[1]
+-                || match (far, near) {
+-                    (
+-                        ScalarValue::IntervalMonthDayNano(Some(f)),
+-                        ScalarValue::IntervalMonthDayNano(Some(n)),
+-                    ) => {
+-                        f.months == n.months
+-                            && f.days == n.days
+-                            && f.nanoseconds > n.nanoseconds
+-                    }
+-                    (
+-                        ScalarValue::IntervalDayTime(Some(f)),
+-                        ScalarValue::IntervalDayTime(Some(n)),
+-                    ) => f.days == n.days && f.milliseconds > n.milliseconds,
+-                    _ => key_type.is_decimal() && far > near,
+-                }
+-        }
+-        _ => false,
+-    };
+-    let mut rounded_any = false;
++    let written = [&frame.start_bound, &frame.end_bound].map(frame_offset);
++    let written = written.map(|offset| offset.cloned());
+     let bounds = [
+         (&mut frame.start_bound, &offsets[0], true),
+         (&mut frame.end_bound, &offsets[1], false),
+     ];
++    let mut roundings = 0;
+     for (bound, offset, is_start) in bounds {
+         let (value, up) = match bound {
+             Preceding(value) => (value, !is_start),
+@@ -1707,67 +1684,98 @@ fn round_frame_offsets(
+         {
+             // An offset that is rounded up can need another digit
+             *value = coerce_scalar_range_aware(&value.data_type(), &rounded)?;
+-            rounded_any = true;
++            roundings += 1;
+         }
+     }
+-    if rounded_any {
+-        let crossed = match (&frame.start_bound, &frame.end_bound) {
+-            (Preceding(far), Preceding(near)) | (Following(near), Following(far)) => {
+-                far < near
+-            }
+-            _ => false,
++
++    // None of the keys 1, 2 and 3 is in `1.9 PRECEDING AND 1.5 PRECEDING`, which is
++    // now `1 PRECEDING AND 2 PRECEDING`. The planner refuses that order, so write
++    // the offset that was rounded up as `-2 FOLLOWING`. A NULL key has its peers.
++    let (far, near) = match (&frame.start_bound, &frame.end_bound) {
++        (Preceding(_), Preceding(_)) => (0, 1),
++        (Following(_), Following(_)) => (1, 0),
++        _ => return Ok(()),
++    };
++    let rounded = [&frame.start_bound, &frame.end_bound].map(frame_offset);
++    let written = written.each_ref().map(Option::as_ref);
++    let offsets = offsets.each_ref().map(Option::as_ref);
++    let both = |offsets: [Option<&ScalarValue>; 2]| {
++        Some([offsets[far]?.clone(), offsets[near]?.clone()])
++    };
++    let (Some(offsets), Some(written), Some(rounded)) =
++        (both(offsets), both(written), both(rounded))
++    else {
++        return Ok(());
++    };
++    let swapped = if let Some(longer) = least_time_between(&rounded) {
++        longer > 0 && least_time_between(&written).is_some_and(|longer| longer <= 0)
++    } else {
++        // Each was rounded by less than a step, so they are one step apart
++        roundings == 2
++            && is_next_decimal(&rounded)
++            && ordered_decimal_offsets(&offsets[0], &offsets[1]) != Some(false)
++    };
++    if swapped {
++        let [far, near] = rounded;
++        let opposite = negate_offset(&near)?;
++        (frame.start_bound, frame.end_bound) = match frame.start_bound {
++            Preceding(_) => (Preceding(far), Following(opposite)),
++            _ => (Preceding(opposite), Following(far)),
+         };
+-        let ordered = ordered
+-            || (crossed
+-                && key_type.is_decimal()
+-                && match (&frame.start_bound, offsets) {
+-                    (Preceding(_), [Some(first), Some(last)]) => {
+-                        ordered_decimal_offsets(first, last) == Some(true)
+-                    }
+-                    (Following(_), [Some(first), Some(last)]) => {
+-                        ordered_decimal_offsets(last, first) == Some(true)
+-                    }
+-                    _ => false,
+-                });
+-        if ordered && (offsets[0] == offsets[1] || crossed) {
+-            // No finite key lies in the gap. Start one tick after the row
+-            // and end at the row. NULL keys still retain their NULL peers.
+-            let back = match key_type {
+-                DataType::Date32 | DataType::Date64 => {
+-                    ScalarValue::new_interval_mdn(0, -1, 0)
+-                }
+-                DataType::Timestamp(unit, _) => ScalarValue::new_interval_mdn(
+-                    0,
+-                    0,
+-                    match unit {
+-                        TimeUnit::Second => -1_000_000_000,
+-                        TimeUnit::Millisecond => -1_000_000,
+-                        TimeUnit::Microsecond => -1_000,
+-                        TimeUnit::Nanosecond => -1,
+-                    },
+-                ),
+-                _ => {
+-                    let Some(scale) = decimal_scale(key_type) else {
+-                        return Ok(());
+-                    };
+-                    ScalarValue::Decimal256(
+-                        Some(i256::from_i128(-1)),
+-                        DECIMAL256_MAX_PRECISION,
+-                        scale,
+-                    )
+-                    .cast_to(key_type)?
+-                }
+-            };
+-            *frame = WindowFrame::new_bounds(
+-                WindowFrameUnits::Range,
+-                Preceding(back),
+-                CurrentRow,
+-            );
+-        }
+     }
+     Ok(())
+ }
+ 
++/// Whether `near` is one more than `far` in the last digit of these decimals,
++/// which can have different precisions
++fn is_next_decimal([far, near]: &[ScalarValue; 2]) -> bool {
++    let coefficient = |offset: &ScalarValue| {
++        let scale = decimal_scale(&offset.data_type())?;
++        let widest = DataType::Decimal256(DECIMAL256_MAX_PRECISION, scale);
++        match offset.cast_to(&widest).ok()? {
++            ScalarValue::Decimal256(value, _, _) => value,
++            _ => None,
++        }
++    };
++    let next = coefficient(far).and_then(|far| far.checked_add(i256::ONE));
++    next.is_some() && next == coefficient(near)
++}
++
++/// The nanoseconds by which the offset `near` is longer than `far`, for the
++/// months where that is the least. `None` if these are not intervals.
++fn least_time_between([far, near]: &[ScalarValue; 2]) -> Option<i128> {
++    const DAY: i128 = 86_400_000_000_000;
++    let parts = |offset: &ScalarValue| match offset {
++        ScalarValue::IntervalMonthDayNano(Some(v)) => {
++            let time = i128::from(v.days) * DAY + i128::from(v.nanoseconds);
++            Some((i128::from(v.months), time))
++        }
++        ScalarValue::IntervalDayTime(Some(v)) => {
++            let time = i128::from(v.days) * DAY + i128::from(v.milliseconds) * 1_000_000;
++            Some((0, time))
++        }
++        ScalarValue::DurationSecond(Some(v)) => Some((0, i128::from(*v) * 1_000_000_000)),
++        ScalarValue::DurationMillisecond(Some(v)) => {
++            Some((0, i128::from(*v) * 1_000_000))
++        }
++        ScalarValue::DurationMicrosecond(Some(v)) => Some((0, i128::from(*v) * 1_000)),
++        _ => None,
++    };
++    let ((far_months, far), (near_months, near)) = (parts(far)?, parts(near)?);
++    let months = near_months - far_months;
++    Some((months * 28 * DAY).min(months * 31 * DAY) + near - far)
++}
++
++fn negate_offset(offset: &ScalarValue) -> Result<ScalarValue> {
++    use ScalarValue::{DurationMicrosecond, DurationMillisecond, DurationSecond};
++    Ok(match offset {
++        DurationSecond(Some(v)) => DurationSecond(Some(-v)),
++        DurationMillisecond(Some(v)) => DurationMillisecond(Some(-v)),
++        DurationMicrosecond(Some(v)) => DurationMicrosecond(Some(-v)),
++        _ => offset.arithmetic_negate()?,
++    })
++}
++
+ /// Return the integer coefficient of the directed bound, or None if the
+ /// offset is already a multiple of the key's smallest step. A fixed number
+ /// of extra digits can round away a nonzero tail, or overflow for wide keys.
+@@ -2559,9 +2567,14 @@ mod test {
+                 if up == down {
+                     assert_eq!((from, to), (side(up.clone()), side(down.clone())));
+                 } else {
+-                    assert!(from.has_negative_offset_part());
+-                    assert_eq!(to, CurrentRow);
+-                    assert_eq!(coerce(key, from.clone(), to.clone())?, (from, to));
++                    // The planner would refuse `1 PRECEDING AND 2 PRECEDING`
++                    let back = super::negate_offset(&up)?;
++                    let expected = match side(offset()) {
++                        Preceding(_) => (Preceding(down.clone()), Following(back)),
++                        _ => (Preceding(back), Following(down.clone())),
++                    };
++                    assert_eq!((from.clone(), to.clone()), expected);
++                    assert_eq!(coerce(key, from, to)?, expected);
+                 }
+             }
+             // Nothing changes if the plan is analyzed again
+@@ -2578,20 +2591,52 @@ mod test {
+         let sub = |s: &str| Preceding(ScalarValue::from(s));
+         assert_eq!(
+             coerce(&key, sub("0.07"), sub("0.03"))?,
+-            (Preceding(decimal(-1)), CurrentRow)
++            (Preceding(decimal(0)), Following(decimal(-1)))
+         );
+         assert_eq!(
+             coerce(&key, sub("0.03"), sub("0.07"))?,
+             (Preceding(decimal(0)), Preceding(decimal(1)))
+         );
+-        for (far, near) in [("0.04", "0.01"), ("3e-2", "0.020"), ("-0.01", "-4e-2")] {
++        for (far, near, down) in [
++            ("0.04", "0.01", 0),
++            ("3e-2", "0.020", 0),
++            ("-0.01", "-4e-2", -1),
++        ] {
+             assert_eq!(
+                 coerce(&key, sub(far), sub(near))?,
+-                (Preceding(decimal(-1)), CurrentRow)
++                (Preceding(decimal(down)), Following(decimal(-down - 1)))
++            );
++            assert_eq!(
++                coerce(&key, sub(near), sub(far))?,
++                (Preceding(decimal(down)), Preceding(decimal(down + 1)))
+             );
+-            let (_, to) = coerce(&key, sub(near), sub(far))?;
+-            assert_ne!(to, CurrentRow);
+         }
++        // Only the offset that is rounded up needs another digit than the key
++        let wide = |v: i128| ScalarValue::Decimal128(Some(v), 38, 1);
++        assert_eq!(
++            coerce(&key, sub("9999.94"), sub("9999.91"))?,
++            (Preceding(decimal(99_999)), Following(wide(-100_000)))
++        );
++        // The same distance in days and hours, and in two spellings
++        let interval = |days, hours: i64| {
++            ScalarValue::new_interval_mdn(0, days, hours * 3_600_000_000_000)
++        };
++        assert_eq!(
++            coerce(
++                &DataType::Date32,
++                Preceding(interval(0, 36)),
++                Preceding(interval(1, 6))
++            )?,
++            (Preceding(interval(0, 24)), Following(interval(-1, -24)))
++        );
++        let second = DataType::Timestamp(TimeUnit::Second, None);
++        assert_eq!(
++            coerce(&second, sub("0.5 seconds"), sub("500 milliseconds"))?,
++            (
++                Preceding(interval(0, 0)),
++                Following(ScalarValue::new_interval_mdn(0, 0, -1_000_000_000))
++            )
++        );
+         check(&key, "0.05", decimal(0), decimal(1))?;
+         check(&key, "1.25", decimal(12), decimal(13))?;
+         check(&key, "-1.25", decimal(-13), decimal(-12))?;
+diff --git a/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt b/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt
+index 7c6b4cf..5300b59 100644
+--- a/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt
++++ b/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt
+@@ -48,5 +48,48 @@ FROM fine ORDER BY i
+ 3 1 2 0
+ 4 1 2 0
+ 
++# No two whole numbers are 1.5 to 1.9 apart. Only NULL keys have rows in their frame.
++query IIIII
++SELECT i,
++  count(*) OVER (ORDER BY k RANGE BETWEEN 1.9 PRECEDING AND 1.5 PRECEDING),
++  count(*) OVER (ORDER BY k RANGE BETWEEN 1.5 FOLLOWING AND 1.9 FOLLOWING),
++  count(*) OVER (ORDER BY k DESC RANGE BETWEEN 1.9 PRECEDING AND 1.5 PRECEDING),
++  count(*) OVER (ORDER BY k RANGE BETWEEN 1.9 PRECEDING AND 0.5 PRECEDING)
++FROM (SELECT column1 AS i, arrow_cast(column2, 'Decimal128(5, 0)') AS k
++  FROM (VALUES (1, 1), (2, 2), (3, 3), (4, NULL), (5, NULL)))
++ORDER BY i
++----
++1 0 0 0 0
++2 0 0 0 1
++3 0 0 0 1
++4 2 2 2 2
++5 2 2 2 2
++
++query IIII
++SELECT i,
++  count(*) OVER (ORDER BY day RANGE BETWEEN INTERVAL '36 hours' PRECEDING AND INTERVAL '30 hours' PRECEDING),
++  count(*) OVER (ORDER BY s RANGE BETWEEN INTERVAL '1.5 seconds' FOLLOWING AND INTERVAL '1.9 seconds' FOLLOWING),
++  count(*) OVER (ORDER BY s RANGE BETWEEN INTERVAL '0.5 seconds' PRECEDING AND INTERVAL '0.5 seconds' PRECEDING)
++FROM fine ORDER BY i
++----
++1 0 0 0
++2 0 0 0
++3 0 0 0
++4 0 0 0
++
++# Rounded up, this offset does not fit in the nanoseconds of an interval
++query II
++SELECT i, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '9223372036.8 seconds' PRECEDING AND INTERVAL '9223372036.1 seconds' PRECEDING)
++FROM (SELECT column1 AS i, arrow_cast(column2, 'Timestamp(Second, Some("Europe/Berlin"))') AS ts
++  FROM (VALUES (1, 0), (2, 9223372036), (3, 9223372037)))
++ORDER BY i
++----
++1 0
++2 0
++3 0
++
++query error start bound .* cannot be larger than end bound
++SELECT count(*) OVER (ORDER BY s RANGE BETWEEN INTERVAL '1.5 seconds' PRECEDING AND INTERVAL '1.9 seconds' PRECEDING) FROM fine;
++
+ statement ok
+ DROP TABLE fine;

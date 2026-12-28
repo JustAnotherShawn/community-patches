@@ -1,0 +1,61 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 6399eae..f6fa636 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1614,7 +1614,26 @@ fn ordered_decimal_offsets(far: &ScalarValue, near: &ScalarValue) -> Option<bool
+     // Compare normalized significands without a fixed precision limit.
+     // Exponents shift the decimal point without creating padding.
+     fn parts(value: &ScalarValue) -> Option<(bool, i128, String)> {
+-        let text = value.try_as_str()??.trim_ascii();
++        // Keep the source coefficient for mixed scales, including a typed
++        // decimal compared with a string. Rescaling to the key loses the tail.
++        let typed;
++        let text = if let Some(Some(text)) = value.try_as_str() {
++            text.trim_ascii()
++        } else {
++            let dtype = value.data_type();
++            let scale = if dtype.is_integer() {
++                0
++            } else {
++                decimal_scale(&dtype)?
++            };
++            let exact = DataType::Decimal256(DECIMAL256_MAX_PRECISION, scale);
++            let ScalarValue::Decimal256(Some(v), _, _) = value.cast_to(&exact).ok()?
++            else {
++                return None;
++            };
++            typed = format!("{v}e{}", -i16::from(scale));
++            typed.as_str()
++        };
+         let unsigned = text.trim_start_matches(['+', '-']);
+         let (mantissa, power) = match unsigned.split_once(['e', 'E']) {
+             Some((m, e)) => (m, i128::from(e.parse::<i64>().ok()?)),
+@@ -1713,7 +1732,7 @@ fn round_frame_offsets(
+         // Each was rounded by less than a step, so they are one step apart
+         roundings == 2
+             && is_next_decimal(&rounded)
+-            && ordered_decimal_offsets(&offsets[0], &offsets[1]) != Some(false)
++            && ordered_decimal_offsets(&offsets[0], &offsets[1]) == Some(true)
+     };
+     if swapped {
+         let [far, near] = rounded;
+@@ -2638,6 +2657,19 @@ mod test {
+                 (Preceding(decimal(down)), Preceding(decimal(down + 1)))
+             );
+         }
++        // Same order in the original values regardless of the source scale.
++        let tenth = ScalarValue::Decimal128(Some(1), 6, 1);
++        let fifth = ScalarValue::Decimal128(Some(20), 6, 2);
++        let whole = DataType::Decimal128(6, 0);
++        for (far, near) in [
++            (fifth.clone(), tenth.clone()),
++            (fifth, ScalarValue::from("0.1")),
++        ] {
++            let (a, b) = coerce(&whole, Preceding(far.clone()), Preceding(near.clone()))?;
++            assert!(matches!(a, Preceding(_)) && matches!(b, Following(_)));
++            let (_, b) = coerce(&whole, Preceding(near), Preceding(far))?;
++            assert!(matches!(b, Preceding(_)));
++        }
+         // Only the offset that is rounded up needs another digit than the key
+         let wide = |v: i128| ScalarValue::Decimal128(Some(v), 38, 1);
+         assert_eq!(

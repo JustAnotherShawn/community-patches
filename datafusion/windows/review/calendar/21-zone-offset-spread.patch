@@ -1,0 +1,107 @@
+diff --git a/datafusion/core/src/physical_planner.rs b/datafusion/core/src/physical_planner.rs
+index 4d60606..ad96376 100644
+--- a/datafusion/core/src/physical_planner.rs
++++ b/datafusion/core/src/physical_planner.rs
+@@ -85,6 +85,7 @@ use datafusion_expr::physical_planning_context::{
+     PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
+ };
+ use datafusion_expr::utils::{expr_to_columns, split_conjunction};
++use datafusion_expr::window_state::time_zone_offset_spread;
+ use datafusion_expr::{
+     Analyze, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension, FetchType,
+     Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show, ShowKind,
+@@ -3016,16 +3017,15 @@ fn can_interval_be_as_long(
+     // Apply the offset spread once per distinct calendar operation, not
+     // once per day. Identical calendar parts cancel even across a gap.
+     if let Some(DataType::Timestamp(_, Some(zone))) = key
+-        && !zone.starts_with(['+', '-'])
+-        && !zone.starts_with("Etc/")
+-        && !matches!(zone.as_ref(), "UTC" | "GMT" | "UCT" | "Zulu" | "Universal")
++        && let Some(spread) = time_zone_offset_spread(zone)
+     {
+         let different_months = lhs.0 != rhs.0;
+         let different_days = lhs.1 != rhs.1 || (different_months && lhs.1 != 0);
+-        // As in range_offset_steps_back, 26 hours covers the full offset
+-        // spread within any one zone in the bundled time zone database.
+-        let leeway =
+-            (i128::from(different_months) + i128::from(different_days)) * 26 * HOUR;
++        // Use the spread of this zone. With that of Apia everywhere, no zone
++        // would refuse `1 DAY PRECEDING AND 2 DAYS PRECEDING`.
++        let leeway = (i128::from(different_months) + i128::from(different_days))
++            * i128::from(spread)
++            * 1_000_000_000;
+         return least(lhs.0, rhs.0, [28 * 24, 31 * 24])
+             + least(lhs.1, rhs.1, [24, 24])
+             + elapsed
+@@ -4310,6 +4310,13 @@ mod tests {
+             assert!(!possible(hours(12), day.clone(), &key(z)));
+         }
+         assert!(!possible(hours(12), hours(13), &apia));
++        // The day before and the day after the skipped one are the same time
++        let two_days = ScalarValue::new_interval_dt(2, 0);
++        assert!(possible(day.clone(), two_days.clone(), &apia));
++        let berlin = key("Europe/Berlin");
++        assert!(!possible(day.clone(), two_days, &berlin));
++        assert!(!possible(hours(12), day.clone(), &berlin));
++        assert!(possible(hours(23), day.clone(), &berlin));
+         let duration = |n| ScalarValue::DurationMillisecond(Some(n));
+         assert!(possible(duration(i64::MAX), day.clone(), &apia));
+         assert!(possible(hours(1), duration(3_600_000), &apia));
+diff --git a/datafusion/expr/src/window_state.rs b/datafusion/expr/src/window_state.rs
+index a76ee3f..401194b 100644
+--- a/datafusion/expr/src/window_state.rs
++++ b/datafusion/expr/src/window_state.rs
+@@ -697,6 +697,25 @@ fn integer_scalar(value: i128, data_type: &DataType) -> Option<ScalarValue> {
+     })
+ }
+ 
++/// Returns by how many seconds the UTC offsets of a time zone differ at most, or
++/// `None` if there is no such zone.
++///
++/// Zero for `UTC` and `+02:00`, a few hours for most zones, and more than a day
++/// for `Pacific/Apia`, where clocks moved from UTC-11 to UTC+14.
++pub fn time_zone_offset_spread(zone: &str) -> Option<i64> {
++    const WEEK: i64 = 7 * 86_400;
++    let zone = zone.parse::<Tz>().ok()?;
++    // From before the first to after the last clock change of all zones
++    let offsets = (-9_000..7_000).filter_map(|week| {
++        let time = DateTime::from_timestamp(week * WEEK, 0)?.naive_utc();
++        Some(zone.offset_from_utc_datetime(&time).fix().local_minus_utc())
++    });
++    let (min, max) = offsets.fold((i32::MAX, i32::MIN), |(min, max), v| {
++        (min.min(v), max.max(v))
++    });
++    Some(i64::from(max) - i64::from(min))
++}
++
+ /// How the targets of a RANGE offset move back while the ORDER BY values advance
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub struct BackwardSteps {
+diff --git a/datafusion/sqllogictest/test_files/window_calendar_frames.slt b/datafusion/sqllogictest/test_files/window_calendar_frames.slt
+index e515adc..bf16bda 100644
+--- a/datafusion/sqllogictest/test_files/window_calendar_frames.slt
++++ b/datafusion/sqllogictest/test_files/window_calendar_frames.slt
+@@ -132,6 +132,23 @@ ORDER BY ts DESC LIMIT 1
+ ----
+ 2025-10-27T02:30:00+01:00 2 2025-10-26T02:30:00+01:00
+ 
++# Clocks in Apia skipped 30 December 2011. The first of January is one day after
++# the 31st, and also two days: a skipped time is the same time on the next day.
++query II
++SELECT i, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 day' PRECEDING AND INTERVAL '2 days' PRECEDING)
++FROM (SELECT column1 AS i, arrow_cast(column2, 'Timestamp(Second, Some("Pacific/Apia"))') AS ts FROM (VALUES
++  (1, '2011-12-30T10:00:00Z'), (2, '2011-12-30T22:00:00Z'), (3, '2011-12-31T10:00:00Z')))
++ORDER BY i
++----
++1 0
++2 0
++3 1
++
++# Clocks in Berlin never moved that far, so this is a mistake
++query error start bound .* cannot be larger than end bound
++SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 day' PRECEDING AND INTERVAL '2 days' PRECEDING)
++FROM (SELECT arrow_cast('2011-12-30T10:00:00Z', 'Timestamp(Second, Some("Europe/Berlin"))') AS ts);
++
+ statement ok
+ DROP TABLE hours;
+ 

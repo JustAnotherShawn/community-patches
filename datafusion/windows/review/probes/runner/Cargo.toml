@@ -1,0 +1,15 @@
+[package]
+name = "df-window-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+futures-core = "0.3"
+datafusion = { path = "../upstream/datafusion/core", default-features = false, features = ["sql"] }
+tokio = {version = "1", features = ["rt-multi-thread","macros"]}
+
+[profile.release]
+lto = false
+codegen-units = 16
+debug = 0

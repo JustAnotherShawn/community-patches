@@ -1,0 +1,131 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index b720e5c..745f260 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1628,6 +1628,32 @@ fn round_frame_offsets(
+     while let DataType::Dictionary(_, value_type) = key_type {
+         key_type = value_type;
+     }
++    // Two same-side bounds can cross only after directed rounding.
++    // Distinguish that case from a frame written in reverse.
++    let ordered = match (&frame.start_bound, &frame.end_bound) {
++        (Preceding(far), Preceding(near)) | (Following(near), Following(far))
++            if !far.is_null() && !near.is_null() =>
++        {
++            offsets[0] == offsets[1]
++                || match (far, near) {
++                    (
++                        ScalarValue::IntervalMonthDayNano(Some(f)),
++                        ScalarValue::IntervalMonthDayNano(Some(n)),
++                    ) => {
++                        f.months == n.months
++                            && f.days == n.days
++                            && f.nanoseconds > n.nanoseconds
++                    }
++                    (
++                        ScalarValue::IntervalDayTime(Some(f)),
++                        ScalarValue::IntervalDayTime(Some(n)),
++                    ) => f.days == n.days && f.milliseconds > n.milliseconds,
++                    _ => key_type.is_decimal() && far > near,
++                }
++        }
++        _ => false,
++    };
++    let mut rounded_any = false;
+     let bounds = [
+         (&mut frame.start_bound, &offsets[0], true),
+         (&mut frame.end_bound, &offsets[1], false),
+@@ -1643,6 +1669,50 @@ fn round_frame_offsets(
+         {
+             // An offset that is rounded up can need another digit
+             *value = coerce_scalar_range_aware(&value.data_type(), &rounded)?;
++            rounded_any = true;
++        }
++    }
++    if ordered && rounded_any {
++        let crossed = match (&frame.start_bound, &frame.end_bound) {
++            (Preceding(far), Preceding(near)) | (Following(near), Following(far)) => {
++                far < near
++            }
++            _ => false,
++        };
++        if offsets[0] == offsets[1] || crossed {
++            // No finite key lies in the gap. Start one tick after the row
++            // and end at the row. NULL keys still retain their NULL peers.
++            let back = match key_type {
++                DataType::Date32 | DataType::Date64 => {
++                    ScalarValue::new_interval_mdn(0, -1, 0)
++                }
++                DataType::Timestamp(unit, _) => ScalarValue::new_interval_mdn(
++                    0,
++                    0,
++                    match unit {
++                        TimeUnit::Second => -1_000_000_000,
++                        TimeUnit::Millisecond => -1_000_000,
++                        TimeUnit::Microsecond => -1_000,
++                        TimeUnit::Nanosecond => -1,
++                    },
++                ),
++                _ => {
++                    let Some(scale) = decimal_scale(key_type) else {
++                        return Ok(());
++                    };
++                    ScalarValue::Decimal256(
++                        Some(i256::from_i128(-1)),
++                        DECIMAL256_MAX_PRECISION,
++                        scale,
++                    )
++                    .cast_to(key_type)?
++                }
++            };
++            *frame = WindowFrame::new_bounds(
++                WindowFrameUnits::Range,
++                Preceding(back),
++                CurrentRow,
++            );
+         }
+     }
+     Ok(())
+@@ -2428,10 +2498,22 @@ mod test {
+                 coerce(key, Preceding(offset()), Following(offset()))?,
+                 (Preceding(down.clone()), Following(down.clone()))
+             );
+-            let (from, to) = coerce(key, Following(offset()), Following(offset()))?;
+-            assert_eq!((from, to), (Following(up.clone()), Following(down.clone())));
+-            let (from, to) = coerce(key, Preceding(offset()), Preceding(offset()))?;
+-            assert_eq!((from, to), (Preceding(down.clone()), Preceding(up)));
++            // Test directed rounding at each near endpoint independently.
++            let (from, _) =
++                coerce(key, Following(offset()), Following(ScalarValue::Null))?;
++            assert_eq!(from, Following(up.clone()));
++            let (_, to) = coerce(key, Preceding(ScalarValue::Null), Preceding(offset()))?;
++            assert_eq!(to, Preceding(up.clone()));
++            for side in [Preceding, Following] {
++                let (from, to) = coerce(key, side(offset()), side(offset()))?;
++                if up == down {
++                    assert_eq!((from, to), (side(up.clone()), side(down.clone())));
++                } else {
++                    assert!(from.has_negative_offset_part());
++                    assert_eq!(to, CurrentRow);
++                    assert_eq!(coerce(key, from.clone(), to.clone())?, (from, to));
++                }
++            }
+             // Nothing changes if the plan is analyzed again
+             assert_eq!(
+                 coerce(key, Preceding(down.clone()), CurrentRow)?,
+@@ -2443,6 +2525,15 @@ mod test {
+         let decimal = |v: i128| ScalarValue::Decimal128(Some(v), 5, 1);
+         let key = DataType::Decimal128(5, 1);
+         check(&key, "0.04", decimal(0), decimal(1))?;
++        let sub = |s: &str| Preceding(ScalarValue::from(s));
++        assert_eq!(
++            coerce(&key, sub("0.07"), sub("0.03"))?,
++            (Preceding(decimal(-1)), CurrentRow)
++        );
++        assert_eq!(
++            coerce(&key, sub("0.03"), sub("0.07"))?,
++            (Preceding(decimal(0)), Preceding(decimal(1)))
++        );
+         check(&key, "0.05", decimal(0), decimal(1))?;
+         check(&key, "1.25", decimal(12), decimal(13))?;
+         check(&key, "-1.25", decimal(-13), decimal(-12))?;

@@ -1,0 +1,3 @@
+@stream s 1 1 x ASC NULLS LAST | SELECT i, arrow_cast(u,'Timestamp(Second, Some("+01:00"))') x FROM (VALUES (1,8210266876798),(2,8210266876799)) t(i,u) ORDER BY i
+;;
+SELECT i, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND INTERVAL '1' MONTH FOLLOWING) n FROM s

@@ -1,0 +1,67 @@
+diff --git a/datafusion/core/src/physical_planner.rs b/datafusion/core/src/physical_planner.rs
+index 139d44f..4d60606 100644
+--- a/datafusion/core/src/physical_planner.rs
++++ b/datafusion/core/src/physical_planner.rs
+@@ -2966,6 +2966,7 @@ fn can_interval_be_as_long(
+     rhs: &ScalarValue,
+     key: Option<&DataType>,
+ ) -> bool {
++    use arrow::datatypes::TimeUnit;
+     let mut key = key;
+     while let Some(DataType::Dictionary(_, inner)) = key {
+         key = Some(inner.as_ref());
+@@ -2973,10 +2974,32 @@ fn can_interval_be_as_long(
+     let parts = |value: &ScalarValue| match value {
+         ScalarValue::IntervalYearMonth(Some(months)) => Some((*months, 0, 0)),
+         ScalarValue::IntervalMonthDayNano(Some(v)) => {
+-            Some((v.months, v.days, v.nanoseconds))
++            Some((v.months, v.days, i128::from(v.nanoseconds)))
+         }
+         ScalarValue::IntervalDayTime(Some(v)) => {
+-            Some((0, v.days, i64::from(v.milliseconds) * 1_000_000))
++            Some((0, v.days, i128::from(v.milliseconds) * 1_000_000))
++        }
++        // Arrow adds a duration to a timestamp of the matching resolution.
++        // A duration is elapsed time, even across a change of local clock.
++        ScalarValue::DurationSecond(Some(n))
++            if matches!(key, Some(DataType::Timestamp(TimeUnit::Second, _))) =>
++        {
++            Some((0, 0, i128::from(*n) * 1_000_000_000))
++        }
++        ScalarValue::DurationMillisecond(Some(n))
++            if matches!(key, Some(DataType::Timestamp(TimeUnit::Millisecond, _))) =>
++        {
++            Some((0, 0, i128::from(*n) * 1_000_000))
++        }
++        ScalarValue::DurationMicrosecond(Some(n))
++            if matches!(key, Some(DataType::Timestamp(TimeUnit::Microsecond, _))) =>
++        {
++            Some((0, 0, i128::from(*n) * 1_000))
++        }
++        ScalarValue::DurationNanosecond(Some(n))
++            if matches!(key, Some(DataType::Timestamp(TimeUnit::Nanosecond, _))) =>
++        {
++            Some((0, 0, i128::from(*n)))
+         }
+         _ => None,
+     };
+@@ -2988,7 +3011,7 @@ fn can_interval_be_as_long(
+         let units = i128::from(rhs) - i128::from(lhs);
+         (units * hours[0]).min(units * hours[1]) * HOUR
+     };
+-    let elapsed = i128::from(rhs.2) - i128::from(lhs.2);
++    let elapsed = rhs.2 - lhs.2;
+     // A named zone can skip a whole day (e.g. Apia, December 2011).
+     // Apply the offset spread once per distinct calendar operation, not
+     // once per day. Identical calendar parts cancel even across a gap.
+@@ -4287,6 +4310,10 @@ mod tests {
+             assert!(!possible(hours(12), day.clone(), &key(z)));
+         }
+         assert!(!possible(hours(12), hours(13), &apia));
++        let duration = |n| ScalarValue::DurationMillisecond(Some(n));
++        assert!(possible(duration(i64::MAX), day.clone(), &apia));
++        assert!(possible(hours(1), duration(3_600_000), &apia));
++        assert!(!possible(hours(1), duration(3_600_001), &apia));
+         assert!(!possible(day, ScalarValue::new_interval_dt(3, 0), &apia));
+     }
+ 

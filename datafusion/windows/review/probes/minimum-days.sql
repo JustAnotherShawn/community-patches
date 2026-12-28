@@ -1,0 +1,3 @@
+SELECT i, count(*) OVER (ORDER BY k RANGE BETWEEN INTERVAL '-2147483647 days -86399500 milliseconds' PRECEDING AND INTERVAL '-2147483648 days 500 milliseconds' PRECEDING) FROM (SELECT column1 AS i, arrow_cast(column2, 'Timestamp(Second, None)') AS k FROM (VALUES (1, NULL), (2, 0), (3, 1), (4, NULL))) ORDER BY i
+;;
+SELECT i, count(*) OVER (ORDER BY k RANGE BETWEEN INTERVAL '-2147483648 days 500 milliseconds' FOLLOWING AND INTERVAL '-2147483647 days -86399500 milliseconds' FOLLOWING) FROM (SELECT column1 AS i, arrow_cast(column2, 'Date32') AS k FROM (VALUES (1, NULL), (2, 0), (3, 1), (4, NULL))) ORDER BY i

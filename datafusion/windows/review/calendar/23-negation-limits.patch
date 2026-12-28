@@ -1,0 +1,105 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index 602f02e..6399eae 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1717,7 +1717,29 @@ fn round_frame_offsets(
+     };
+     if swapped {
+         let [far, near] = rounded;
+-        let opposite = negate_offset(&near)?;
++        let calendar = |offset: &ScalarValue| match offset {
++            ScalarValue::IntervalMonthDayNano(Some(v)) => Some((v.months, v.days)),
++            ScalarValue::IntervalDayTime(Some(v)) => Some((0, v.days)),
++            _ => None,
++        };
++        let opposite = match negate_offset(&near) {
++            Ok(opposite) => opposite,
++            // The minimum day or month has no positive counterpart. Only
++            // identical civil shifts cancel on every row, even across DST.
++            // A crossed gap then contains no finite key. Keep NULL peers.
++            Err(_) if calendar(&far).is_some_and(|c| Some(c) == calendar(&near)) => {
++                let back = match key_type {
++                    DataType::Date32 | DataType::Date64 => {
++                        ScalarValue::new_interval_mdn(0, -1, 0)
++                    }
++                    _ => ScalarValue::new_interval_mdn(0, 0, -1_000_000_000),
++                };
++                frame.start_bound = Preceding(back);
++                frame.end_bound = CurrentRow;
++                return Ok(());
++            }
++            Err(err) => return Err(err),
++        };
+         (frame.start_bound, frame.end_bound) = match frame.start_bound {
+             Preceding(_) => (Preceding(far), Following(opposite)),
+             _ => (Preceding(opposite), Following(far)),
+@@ -1768,10 +1790,15 @@ fn least_time_between([far, near]: &[ScalarValue; 2]) -> Option<i128> {
+ 
+ fn negate_offset(offset: &ScalarValue) -> Result<ScalarValue> {
+     use ScalarValue::{DurationMicrosecond, DurationMillisecond, DurationSecond};
++    let negate = |v: i64| {
++        v.checked_neg().ok_or_else(|| {
++            plan_datafusion_err!("Cannot negate the minimum RANGE duration")
++        })
++    };
+     Ok(match offset {
+-        DurationSecond(Some(v)) => DurationSecond(Some(-v)),
+-        DurationMillisecond(Some(v)) => DurationMillisecond(Some(-v)),
+-        DurationMicrosecond(Some(v)) => DurationMicrosecond(Some(-v)),
++        DurationSecond(Some(v)) => DurationSecond(Some(negate(*v)?)),
++        DurationMillisecond(Some(v)) => DurationMillisecond(Some(negate(*v)?)),
++        DurationMicrosecond(Some(v)) => DurationMicrosecond(Some(negate(*v)?)),
+         _ => offset.arithmetic_negate()?,
+     })
+ }
+@@ -2637,6 +2664,27 @@ mod test {
+                 Following(ScalarValue::new_interval_mdn(0, 0, -1_000_000_000))
+             )
+         );
++        // Date fields at their minimum cannot be negated. A common
++        // calendar part can still be removed from a sub-second gap.
++        for gap in [
++            ScalarValue::new_interval_mdn(i32::MIN, 0, 500_000_000),
++            ScalarValue::new_interval_mdn(0, i32::MIN, 500_000_000),
++            ScalarValue::new_interval_dt(i32::MIN, 500),
++        ] {
++            for side in [Preceding, Following] {
++                let (a, b) = coerce(&second, side(gap.clone()), side(gap.clone()))?;
++                assert!(a.has_negative_offset_part());
++                assert_eq!(b, CurrentRow);
++                assert_eq!(coerce(&second, a.clone(), b.clone())?, (a, b));
++            }
++        }
++        for duration in [
++            ScalarValue::DurationSecond(Some(i64::MIN)),
++            ScalarValue::DurationMillisecond(Some(i64::MIN)),
++            ScalarValue::DurationMicrosecond(Some(i64::MIN)),
++        ] {
++            assert!(super::negate_offset(&duration).is_err());
++        }
+         check(&key, "0.05", decimal(0), decimal(1))?;
+         check(&key, "1.25", decimal(12), decimal(13))?;
+         check(&key, "-1.25", decimal(-13), decimal(-12))?;
+diff --git a/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt b/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt
+index 5300b59..15cae70 100644
+--- a/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt
++++ b/datafusion/sqllogictest/test_files/window_frame_fine_offsets.slt
+@@ -91,5 +91,18 @@ ORDER BY i
+ query error start bound .* cannot be larger than end bound
+ SELECT count(*) OVER (ORDER BY s RANGE BETWEEN INTERVAL '1.5 seconds' PRECEDING AND INTERVAL '1.9 seconds' PRECEDING) FROM fine;
+ 
++# The minimum day cannot be negated. The fractional target lies
++# between seconds for every finite key, while NULLs still see their peers.
++query II
++SELECT i, count(*) OVER (ORDER BY k RANGE BETWEEN INTERVAL '-2147483648 days 500 milliseconds' PRECEDING AND INTERVAL '-2147483648 days 500 milliseconds' PRECEDING)
++FROM (SELECT column1 AS i, arrow_cast(column2, 'Timestamp(Second, None)') AS k
++  FROM (VALUES (1, NULL), (2, 0), (3, 1), (4, NULL)))
++ORDER BY i
++----
++1 2
++2 0
++3 0
++4 2
++
+ statement ok
+ DROP TABLE fine;

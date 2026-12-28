@@ -1,0 +1,266 @@
+{
+  "nine_512": {
+    "stock": {
+      "stddev_pop": {
+        "exact": 217,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 99530,
+        "over_1ppm_after_expiry": 99488,
+        "max_steps": 136005594723324577,
+        "worst": [
+          4457,
+          57.62212646609509,
+          68719476736.0
+        ]
+      },
+      "corr": {
+        "exact": 0,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99999,
+        "over_1ppm_after_expiry": 99488,
+        "max_steps": 9086802280396587897,
+        "worst": [
+          16673,
+          -0.04925088602447048,
+          6.552899061148565e-08
+        ]
+      },
+      "covar_pop": {
+        "exact": 2,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 99998,
+        "over_1ppm_after_expiry": 99488,
+        "max_steps": 9320267553244760581,
+        "worst": [
+          16673,
+          -90.83353263344885,
+          143635.60619847535
+        ]
+      },
+      "regr_slope": {
+        "exact": 0,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99999,
+        "over_1ppm_after_expiry": 99488,
+        "max_steps": 8945093228747451631,
+        "worst": [
+          16673,
+          -0.027169363849670718,
+          4.0824363568050465e-17
+        ]
+      },
+      "regr_intercept": {
+        "exact": 122,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99698,
+        "over_1ppm_after_expiry": 99488,
+        "max_steps": 9379738455087699562,
+        "worst": [
+          11234,
+          -25161663.72851683,
+          4999.444609334029
+        ]
+      },
+      "regr_r2": {
+        "exact": 0,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99999,
+        "over_1ppm_after_expiry": 99488,
+        "max_steps": 171826855957237965,
+        "worst": [
+          16673,
+          0.0024256497741953816,
+          7.735723797373376e-15
+        ]
+      }
+    },
+    "candidate": {
+      "stddev_pop": {
+        "exact": 100000,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "corr": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "covar_pop": {
+        "exact": 100000,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "regr_slope": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "regr_intercept": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "regr_r2": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      }
+    }
+  },
+  "nine_8192": {
+    "stock": {
+      "stddev_pop": {
+        "exact": 462,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 97965,
+        "over_1ppm_after_expiry": 91808,
+        "max_steps": 131759744453858930,
+        "worst": [
+          8197,
+          57.73183262398816,
+          36444005999.71259
+        ]
+      },
+      "corr": {
+        "exact": 3,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99992,
+        "over_1ppm_after_expiry": 91808,
+        "max_steps": 9087402585373940667,
+        "worst": [
+          50704,
+          0.0066530391935098535,
+          -5.271619942313316e-07
+        ]
+      },
+      "covar_pop": {
+        "exact": 6,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 99988,
+        "over_1ppm_after_expiry": 91808,
+        "max_steps": 9316553578588809542,
+        "worst": [
+          50704,
+          12.207336180865592,
+          -610555.1853482872
+        ]
+      },
+      "regr_slope": {
+        "exact": 11,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99963,
+        "over_1ppm_after_expiry": 91808,
+        "max_steps": 8948156858882409036,
+        "worst": [
+          50704,
+          0.003662087387269425,
+          -4.507353581358655e-16
+        ]
+      },
+      "regr_intercept": {
+        "exact": 193,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99451,
+        "over_1ppm_after_expiry": 91808,
+        "max_steps": 9367327437830649680,
+        "worst": [
+          50704,
+          -3657087.4618464313,
+          4999.925530235899
+        ]
+      },
+      "regr_r2": {
+        "exact": 0,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 99998,
+        "over_1ppm_after_expiry": 91808,
+        "max_steps": 124455996834292121,
+        "worst": [
+          36798,
+          5.5341599761897025e-05,
+          2.6799418569146395e-13
+        ]
+      }
+    },
+    "candidate": {
+      "stddev_pop": {
+        "exact": 100000,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "corr": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "covar_pop": {
+        "exact": 100000,
+        "null_ok": 0,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "regr_slope": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "regr_intercept": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      },
+      "regr_r2": {
+        "exact": 99999,
+        "null_ok": 1,
+        "invalid": 0,
+        "over_1_step": 0,
+        "over_1ppm_after_expiry": 0,
+        "max_steps": 0
+      }
+    }
+  }
+}

@@ -1,0 +1,112 @@
+--- a/datafusion/core/src/physical_planner.rs
++++ b/datafusion/core/src/physical_planner.rs
+@@ -2956,6 +2956,31 @@
+         Expr::Column(col) => col.name == column_name,
+         _ => false,
+     }
++}
++
++/// Whether the interval `lhs` is at least as long as `rhs` from some dates.
++/// The order of the values does not tell, as they compare by their months, then
++/// days, then nanoseconds: `59 DAY` is less than `1 MONTH`, `36 HOUR` than `1 DAY`.
++fn can_interval_be_as_long(lhs: &ScalarValue, rhs: &ScalarValue) -> bool {
++    let (
++        ScalarValue::IntervalMonthDayNano(Some(lhs)),
++        ScalarValue::IntervalMonthDayNano(Some(rhs)),
++    ) = (lhs, rhs)
++    else {
++        return false;
++    };
++    const HOUR: i128 = 3_600_000_000_000;
++    let least = |lhs: i32, rhs: i32, hours: [i128; 2]| {
++        let units = i128::from(rhs) - i128::from(lhs);
++        (units * hours[0]).min(units * hours[1]) * HOUR
++    };
++    // The least that `rhs` is longer by. A month has 28 to 31 days, and a day
++    // has 23 to 25 hours where clocks change.
++    least(lhs.months, rhs.months, [28 * 23, 31 * 25])
++        + least(lhs.days, rhs.days, [23, 25])
++        + i128::from(rhs.nanoseconds)
++        - i128::from(lhs.nanoseconds)
++        <= 0
+ }
+ 
+ /// Check if window bounds are valid after schema information is available, and
+@@ -2969,10 +2994,12 @@
+         | (WindowFrameBound::Following(_), WindowFrameBound::CurrentRow)
+         | (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_)) => false,
+         (WindowFrameBound::Preceding(lhs), WindowFrameBound::Preceding(rhs)) => {
+-            !rhs.is_null() && (lhs.is_null() || (lhs >= rhs))
++            !rhs.is_null()
++                && (lhs.is_null() || lhs >= rhs || can_interval_be_as_long(lhs, rhs))
+         }
+         (WindowFrameBound::Following(lhs), WindowFrameBound::Following(rhs)) => {
+-            !lhs.is_null() && (rhs.is_null() || (lhs <= rhs))
++            !lhs.is_null()
++                && (rhs.is_null() || lhs <= rhs || can_interval_be_as_long(rhs, lhs))
+         }
+         _ => true,
+     }
+@@ -3963,7 +3990,7 @@
+         Accumulator, AggregateUDF, AggregateUDFImpl, ExprFunctionExt, HigherOrderUDF,
+         LogicalPlanBuilder, Partitioning as LogicalPartitioning, RangePartitioning,
+         ScalarUDF, Signature, TableSource, UserDefinedLogicalNodeCore, Volatility,
+-        WindowFunctionDefinition, WindowUDF, col, lit, scalar_subquery,
++        WindowFrameUnits, WindowFunctionDefinition, WindowUDF, col, lit, scalar_subquery,
+     };
+     use datafusion_functions_aggregate::count::{count_all, count_udaf};
+     use datafusion_functions_aggregate::expr_fn::sum;
+@@ -4128,6 +4155,53 @@
+ 
+         fn task_ctx(&self) -> Arc<TaskContext> {
+             self.inner.task_ctx()
++        }
++    }
++
++    #[test]
++    fn window_frame_bound_order_of_intervals() {
++        let interval = |(months, days, hours): (i32, i32, i64)| {
++            let nanoseconds = hours * 3_600_000_000_000;
++            ScalarValue::new_interval_mdn(months, days, nanoseconds)
++        };
++        for (long, short, expected) in [
++            ((0, 5, 0), (0, 3, 0), true),
++            ((0, 3, 0), (0, 5, 0), false),
++            ((0, 23, 0), (0, 24, 0), false),
++            ((0, 0, 1), (0, 0, 2), false),
++            // More of a smaller unit can be longer
++            ((0, 59, 0), (1, 0, 0), true),
++            ((0, 0, 36), (0, 1, 0), true),
++            ((0, 400, 0), (12, 0, 0), true),
++            ((0, 0, 12), (0, 1, 0), false),
++            ((0, 5, 0), (1, 0, 0), false),
++            // It depends on the date
++            ((1, 0, 0), (0, 30, 0), true),
++            ((0, 30, 0), (1, 0, 0), true),
++            ((0, 0, 24), (0, 1, 0), true),
++        ] {
++            let (long, short) = (interval(long), interval(short));
++            let preceding = WindowFrame::new_bounds(
++                WindowFrameUnits::Range,
++                WindowFrameBound::Preceding(long.clone()),
++                WindowFrameBound::Preceding(short.clone()),
++            );
++            let message = format!("{long} and {short}");
++            assert_eq!(
++                is_window_frame_bound_valid(&preceding),
++                expected,
++                "{message}"
++            );
++            let following = WindowFrame::new_bounds(
++                WindowFrameUnits::Range,
++                WindowFrameBound::Following(short),
++                WindowFrameBound::Following(long),
++            );
++            assert_eq!(
++                is_window_frame_bound_valid(&following),
++                expected,
++                "{message}"
++            );
+         }
+     }
+ 

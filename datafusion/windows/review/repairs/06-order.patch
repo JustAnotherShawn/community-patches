@@ -1,0 +1,170 @@
+diff --git a/datafusion/expr/src/window_frame.rs b/datafusion/expr/src/window_frame.rs
+--- a/datafusion/expr/src/window_frame.rs
++++ b/datafusion/expr/src/window_frame.rs
+@@ -355,6 +355,27 @@
+ }
+ 
+ impl WindowFrameBound {
++    /// Whether the offset has a negative component. A mixed interval such as
++    /// `1 month -30 days` can shift in either direction depending on the row.
++    pub fn has_negative_offset_part(&self) -> bool {
++        let offset = match self {
++            Self::Preceding(value) | Self::Following(value) => value,
++            Self::CurrentRow => return false,
++        };
++        match offset {
++            ScalarValue::IntervalYearMonth(Some(months)) => *months < 0,
++            ScalarValue::IntervalDayTime(Some(v)) => v.days < 0 || v.milliseconds < 0,
++            ScalarValue::IntervalMonthDayNano(Some(v)) => {
++                v.months < 0 || v.days < 0 || v.nanoseconds < 0
++            }
++            value => {
++                !value.is_null()
++                    && ScalarValue::new_zero(&value.data_type())
++                        .is_ok_and(|zero| *value < zero)
++            }
++        }
++    }
++
+     pub fn is_unbounded(&self) -> bool {
+         match self {
+             WindowFrameBound::Preceding(elem) => elem.is_null(),
+diff --git a/datafusion/physical-expr/src/window/window_expr.rs b/datafusion/physical-expr/src/window/window_expr.rs
+--- a/datafusion/physical-expr/src/window/window_expr.rs
++++ b/datafusion/physical-expr/src/window/window_expr.rs
+@@ -783,7 +783,7 @@
+         WindowFrameBound::CurrentRow => {
+             is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
+         }
+-        WindowFrameBound::Preceding(delta) if !has_negative_part(delta) => {
++        WindowFrameBound::Preceding(_) if !end_bound.has_negative_offset_part() => {
+             is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
+         }
+         // `INTERVAL '1 month -30 days' PRECEDING` can be after the current row
+@@ -812,20 +812,6 @@
+                 std::slice::from_ref(sort_options),
+             )?
+             .is_lt())
+-        }
+-    }
+-}
+-
+-/// Whether a RANGE offset, or a part of an interval, is negative
+-fn has_negative_part(offset: &ScalarValue) -> bool {
+-    match offset {
+-        ScalarValue::IntervalYearMonth(Some(months)) => *months < 0,
+-        ScalarValue::IntervalDayTime(Some(v)) => v.days < 0 || v.milliseconds < 0,
+-        ScalarValue::IntervalMonthDayNano(Some(v)) => {
+-            v.months < 0 || v.days < 0 || v.nanoseconds < 0
+-        }
+-        value => {
+-            ScalarValue::new_zero(&value.data_type()).is_ok_and(|zero| *value < zero)
+         }
+     }
+ }
+diff --git a/datafusion/physical-plan/src/windows/mod.rs b/datafusion/physical-plan/src/windows/mod.rs
+--- a/datafusion/physical-plan/src/windows/mod.rs
++++ b/datafusion/physical-plan/src/windows/mod.rs
+@@ -494,6 +494,14 @@
+ }
+ 
+ fn frame_contains_current_row(frame: &WindowFrame) -> bool {
++    // A negative or mixed offset can put a PRECEDING start after the row,
++    // or a FOLLOWING end before it. Even MAX of a non-null column can then
++    // produce NULL between two non-null results.
++    if frame.start_bound.has_negative_offset_part()
++        || frame.end_bound.has_negative_offset_part()
++    {
++        return false;
++    }
+     matches!(
+         frame.start_bound,
+         WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow
+@@ -795,6 +803,30 @@
+             infinite_source,
+             None,
+         )?))
++    }
++
++    #[test]
++    fn current_row_is_not_guaranteed_with_negative_range_offsets() {
++        use datafusion_common::ScalarValue;
++        use datafusion_expr::WindowFrameBound::{CurrentRow, Following};
++        use datafusion_expr::WindowFrameUnits::Range;
++
++        for (offset, guaranteed) in [
++            (ScalarValue::Int64(None), true),
++            (ScalarValue::Int64(Some(0)), true),
++            (ScalarValue::Int64(Some(-1)), false),
++            (ScalarValue::new_interval_mdn(1, 30, 0), true),
++            (ScalarValue::new_interval_mdn(1, -30, 0), false),
++            (ScalarValue::new_interval_dt(1, -1), false),
++        ] {
++            let frame = WindowFrame::new_bounds(Range, CurrentRow, Following(offset));
++            assert_eq!(frame_contains_current_row(&frame), guaranteed, "{frame}");
++            assert_eq!(
++                frame_contains_current_row(&frame.reverse()),
++                guaranteed,
++                "reverse of {frame}"
++            );
++        }
+     }
+ 
+     #[tokio::test]
+diff --git a/datafusion/sqllogictest/test_files/window_frame_negative_offsets.slt b/datafusion/sqllogictest/test_files/window_frame_negative_offsets.slt
+--- a/datafusion/sqllogictest/test_files/window_frame_negative_offsets.slt
++++ b/datafusion/sqllogictest/test_files/window_frame_negative_offsets.slt
+@@ -71,6 +71,53 @@
+ 0 1 2
+ 100 3 1
+ 
++# The frame contains exactly x - 1. MAX in input order is NULL, 1, NULL, 4.
++# Assuming that the frame includes x would remove the final sort.
++query I
++SELECT MAX(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND '-1' FOLLOWING) AS m
++FROM (VALUES (1), (2), (4), (5)) AS t(x)
++ORDER BY m NULLS LAST
++----
++1
++4
++NULL
++NULL
++
++# A growing MAX may start with NULL even if its argument is non-nullable.
++query I
++SELECT MAX(coalesce(x, 0)) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND '-1' FOLLOWING) AS m
++FROM (VALUES (1), (2), (4), (5)) AS t(x)
++ORDER BY m NULLS LAST
++----
++1
++2
++4
++NULL
++
++# A shrinking MIN may similarly end with NULL.
++query I
++SELECT MIN(coalesce(x, 0)) OVER (ORDER BY x RANGE BETWEEN '-1' PRECEDING AND UNBOUNDED FOLLOWING) AS m
++FROM (VALUES (1), (2), (4), (5)) AS t(x)
++ORDER BY m NULLS FIRST
++----
++NULL
++2
++4
++5
++
++# A month after February 1 minus 30 days is January 30. Only that row's
++# frame is empty, so MAX(d) produces a NULL between two non-null dates.
++query D
++SELECT MAX(d) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND INTERVAL '1 month -30 days' FOLLOWING) AS m
++FROM (VALUES (DATE '2025-01-01'), (DATE '2025-02-01'),
++             (DATE '2025-03-01'), (DATE '2025-04-01')) AS t(d)
++ORDER BY m NULLS LAST
++----
++2025-01-01
++2025-03-01
++2025-04-01
++NULL
++
+ statement ok
+ DROP TABLE days;
+ 

@@ -1,0 +1,148 @@
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -14,8 +14,8 @@
+ 
+ use arrow::datatypes::{
+     DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION,
+-    DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE, DataType, Field, FieldRef,
+-    IntervalDayTime, IntervalMonthDayNano, IntervalUnit, Schema, TimeUnit, i256,
++    DECIMAL256_MAX_PRECISION, DataType, Field, FieldRef, IntervalDayTime,
++    IntervalMonthDayNano, IntervalUnit, Schema, TimeUnit, i256,
+ };
+ use arrow::temporal_conversions::SECONDS_IN_DAY;
+ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+@@ -1657,6 +1657,80 @@
+     Ok(())
+ }
+ 
++/// Return the integer coefficient of the directed bound, or None if the
++/// offset is already a multiple of the key's smallest step. A fixed number
++/// of extra digits can round away a nonzero tail, or overflow for wide keys.
++fn decimal_bound(offset: &ScalarValue, scale: i8, up: bool) -> Option<i256> {
++    let (whole, negative) = if let ScalarValue::Utf8(Some(text)) = offset {
++        // The ordinary cast already validated the syntax and range. Keep
++        // the digits up to the key scale, then test the entire tail.
++        let text = text.trim_ascii();
++        let negative = text.starts_with('-');
++        let unsigned = text.trim_start_matches(['+', '-']);
++        let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
++            Some((m, e)) => (m, e.parse::<i64>().unwrap_or(i64::MIN)),
++            None => (unsigned, 0),
++        };
++        let point = mantissa.find('.').unwrap_or(mantissa.len());
++        let keep = i64::try_from(point)
++            .ok()?
++            .saturating_add(i64::from(scale))
++            .saturating_add(exponent);
++        if keep >= i64::try_from(mantissa.len()).ok()? {
++            return None;
++        }
++        let mut digits = mantissa.bytes().filter(u8::is_ascii_digit);
++        let whole = digits
++            .by_ref()
++            .take(usize::try_from(keep).unwrap_or(0))
++            .try_fold(i256::ZERO, |v, digit| {
++                v.checked_mul(i256::from_i128(10))?
++                    .checked_add(i256::from_i128(i128::from(digit - b'0')))
++            })?;
++        if !digits.any(|d| d != b'0') {
++            return None;
++        }
++        (
++            if negative {
++                whole.checked_neg()?
++            } else {
++                whole
++            },
++            negative,
++        )
++    } else {
++        // Typed decimal and integer offsets already have an exact coefficient.
++        // Floating offsets keep their existing conversion.
++        let dtype = offset.data_type();
++        let source = if dtype.is_integer() {
++            0
++        } else {
++            decimal_scale(&dtype)?
++        };
++        if source <= scale {
++            return None;
++        }
++        let exact = DataType::Decimal256(DECIMAL256_MAX_PRECISION, source);
++        let ScalarValue::Decimal256(Some(v), _, _) = offset.cast_to(&exact).ok()? else {
++            return None;
++        };
++        let places = u32::try_from(i16::from(source) - i16::from(scale)).ok()?;
++        let (whole, tail) = match i256::from_i128(10).checked_pow(places) {
++            Some(unit) => v.checked_div_rem(unit)?,
++            None => (i256::ZERO, v),
++        };
++        if tail == i256::ZERO {
++            return None;
++        }
++        (whole, tail.is_negative())
++    };
++    match (up, negative) {
++        (true, false) => whole.checked_add(i256::ONE),
++        (false, true) => whole.checked_sub(i256::ONE),
++        _ => Some(whole),
++    }
++}
++
+ /// Rounds `offset` to a multiple of the smallest distance between two values of
+ /// `key_type`. Returns `None` if it is one, or if the type has no such distance.
+ /// `coerced` is the offset after its coercion, which rounds decimals to nearest.
+@@ -1703,23 +1777,7 @@
+         }
+         _ => {
+             let scale = decimal_scale(key_type)?;
+-            // More digits than any key has. A float is not exact, so 0.1 must
+-            // not become 0.2 because the nearest float is slightly larger.
+-            let fine_scale = scale.saturating_add(38).min(DECIMAL256_MAX_SCALE);
+-            let fine_type = DataType::Decimal256(DECIMAL256_MAX_PRECISION, fine_scale);
+-            let fine = match offset {
+-                ScalarValue::Utf8(Some(text)) => {
+-                    ScalarValue::try_from_string(text.clone(), &fine_type)
+-                }
+-                value if value.data_type().is_floating() => return None,
+-                value => value.cast_to(&fine_type),
+-            };
+-            let Ok(ScalarValue::Decimal256(Some(fine), _, _)) = fine else {
+-                return None;
+-            };
+-            let digits = u32::try_from(fine_scale - scale).ok()?;
+-            let unit = i256::from_i128(10).checked_pow(digits)?;
+-            let rounded = round(fine, unit)?.checked_div(unit)?;
++            let rounded = decimal_bound(offset, scale, up)?;
+             let precision = DECIMAL256_MAX_PRECISION;
+             Some(ScalarValue::Decimal256(Some(rounded), precision, scale))
+         }
+@@ -2347,6 +2405,28 @@
+         let wide = ScalarValue::Decimal128(Some(100_000), 38, 1);
+         check(&key, "9999.94", decimal(99_999), wide)?;
+ 
++        // A nonzero digit beyond the first 38 decimal places still
++        // determines which side of a key the target falls on.
++        let integer = DataType::Decimal128(6, 0);
++        let digit = |v| ScalarValue::Decimal128(Some(v), 6, 0);
++        check(
++            &integer,
++            "0.999999999999999999999999999999999999999",
++            digit(0),
++            digit(1),
++        )?;
++        check(&integer, "-1e-40", digit(-1), digit(0))?;
++        // 10^38 + 0.75 fits this key type, but not Decimal256(76, 38).
++        let wide = DataType::Decimal256(60, 0);
++        let val = |v| {
++            ScalarValue::Decimal256(Some(arrow::datatypes::i256::from_i128(v)), 60, 0)
++        };
++        let n = 10_i128.pow(38);
++        check(&wide, &format!("{n}.75"), val(n), val(n + 1))?;
++        let tiny = ScalarValue::Decimal256(Some(arrow::datatypes::i256::ONE), 76, 40);
++        let (_, end) = coerce(&integer, Preceding(digit(1)), Preceding(tiny))?;
++        assert_eq!(end, Preceding(digit(1)));
++
+         let interval = |days, nanos| {
+             let value = IntervalMonthDayNano::new(1, days, nanos);
+             ScalarValue::IntervalMonthDayNano(Some(value))

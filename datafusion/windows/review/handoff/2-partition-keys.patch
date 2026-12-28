@@ -1,0 +1,285 @@
+--- a/datafusion/physical-plan/src/topk/mod.rs
++++ b/datafusion/physical-plan/src/topk/mod.rs
+@@ -1720,7 +1720,7 @@
+ }
+ 
+ /// Whether a column of `data_type` can hold a dictionary, at any depth.
+-fn has_dictionary(data_type: &DataType) -> bool {
++pub(crate) fn has_dictionary(data_type: &DataType) -> bool {
+     match data_type {
+         DataType::Dictionary(..) => true,
+         DataType::List(field)
+--- a/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
++++ b/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
+@@ -33,9 +33,12 @@
+ 
+ use arrow::compute::take_record_batch;
+ use arrow::{
+-    array::{Array, ArrayRef, RecordBatchOptions, UInt32Array, UInt32Builder},
++    array::{
++        Array, ArrayData, ArrayRef, RecordBatchOptions, UInt32Array, UInt32Builder,
++        make_array,
++    },
+     compute::{concat, concat_batches, sort_to_indices, take_arrays},
+-    datatypes::SchemaRef,
++    datatypes::{DataType, SchemaRef},
+     record_batch::RecordBatch,
+ };
+ use datafusion_common::hash_utils::create_hashes;
+@@ -49,7 +52,6 @@
+     plan_err,
+ };
+ use datafusion_execution::TaskContext;
+-use datafusion_expr::ColumnarValue;
+ use datafusion_expr::window_state::PartitionBatchState;
+ use datafusion_physical_expr::window::{
+     PartitionBatches, PartitionKey, PartitionWindowAggStates, WindowEvalContext,
+@@ -61,6 +63,7 @@
+ };
+ 
+ use crate::execution_plan::{CardinalityEffect, LimitBehavior, WindowLookahead};
++use crate::topk::has_dictionary;
+ use crate::windows::WindowUDFExpr;
+ use datafusion_common::hash_utils::RandomState;
+ use datafusion_expr::{LimitEffect, WindowFrameBound, WindowFrameUnits};
+@@ -964,8 +967,8 @@
+         // Number of rows in each partition:
+         let mut counts: Vec<usize> = vec![];
+         for (&hash, row_idx) in self.batch_hashes.iter().zip(0u32..) {
++            let row = get_row_at_idx(columns, row_idx as usize)?;
+             let entry = self.row_map_batch.find_mut(hash, |(_, group_idx)| {
+-                let row = get_row_at_idx(columns, row_idx as usize).unwrap();
+                 // Handle hash collisions with an equality check:
+                 row == keys[*group_idx]
+             });
+@@ -975,7 +978,7 @@
+                 let group_idx = keys.len();
+                 self.row_map_batch
+                     .insert_unique(hash, (hash, group_idx), |(hash, _)| *hash);
+-                keys.push(get_row_at_idx(columns, row_idx as usize)?);
++                keys.push(row);
+                 counts.push(0);
+                 group_idx
+             };
+@@ -1018,9 +1021,8 @@
+         self.row_map_out.clear();
+         let mut partition_indices: Vec<(PartitionKey, Vec<u32>)> = vec![];
+         for (hash, row_idx) in self.input_buffer_hashes.iter().zip(0u32..) {
++            let row = get_row_at_idx(&partition_by_columns, row_idx as usize)?;
+             let entry = self.row_map_out.find_mut(*hash, |(_, group_idx, _)| {
+-                let row =
+-                    get_row_at_idx(&partition_by_columns, row_idx as usize).unwrap();
+                 row == partition_indices[*group_idx].0
+             });
+             if let Some((_, group_idx, n_out)) = entry {
+@@ -1030,7 +1032,6 @@
+                 }
+                 indices.push(row_idx);
+             } else {
+-                let row = get_row_at_idx(&partition_by_columns, row_idx as usize)?;
+                 let min_out = window_agg_states
+                     .iter()
+                     .map(|window_agg_state| {
+@@ -1140,8 +1141,8 @@
+             evaluate_partition_ranges(num_rows, &partition_columns_ordered)?;
+         let partition_bys = partition_columns
+             .into_iter()
+-            .map(|arr| arr.values)
+-            .collect::<Vec<ArrayRef>>();
++            .map(|arr| canonical_partition_column(arr.values))
++            .collect::<Result<Vec<ArrayRef>>>()?;
+ 
+         // Only the first partition, which may continue a buffered one, and the
+         // last, which may continue in the next batch, need to be buffered.
+@@ -1243,15 +1244,50 @@
+     window_expr[0]
+         .partition_by()
+         .iter()
+-        .map(|item| match item.evaluate(record_batch)? {
+-            ColumnarValue::Array(array) => Ok(array),
+-            ColumnarValue::Scalar(scalar) => {
+-                scalar.to_array_of_size(record_batch.num_rows())
+-            }
++        .map(|item| {
++            let values = item
++                .evaluate(record_batch)?
++                .into_array(record_batch.num_rows())?;
++            canonical_partition_column(values)
+         })
+         .collect()
+ }
+ 
++/// Within a nested PARTITION BY value, a null dictionary key and a key pointing
++/// to a null value must identify the same partition, even across batches.
++/// Canonicalize the lookup column before hashing. Taking a single ListView row
++/// retains its entire child, so canonicalizing one row at a time can repeatedly
++/// scan the full dictionary key buffer. The original output stays unchanged.
++fn canonical_partition_column(column: ArrayRef) -> Result<ArrayRef> {
++    if !column.data_type().is_nested() || !has_dictionary(column.data_type()) {
++        return Ok(column);
++    }
++    Ok(make_array(with_canonical_dictionary_nulls(
++        column.to_data(),
++    )?))
++}
++
++fn with_canonical_dictionary_nulls(data: ArrayData) -> Result<ArrayData> {
++    if !has_dictionary(data.data_type()) {
++        return Ok(data);
++    }
++    let nulls = if matches!(data.data_type(), DataType::Dictionary(_, _)) {
++        make_array(data.clone()).logical_nulls()
++    } else {
++        data.nulls().cloned()
++    };
++    let children = data
++        .child_data()
++        .iter()
++        .map(|child| with_canonical_dictionary_nulls(child.clone()))
++        .collect::<Result<_>>()?;
++    Ok(data
++        .into_builder()
++        .nulls(nulls)
++        .child_data(children)
++        .build()?)
++}
++
+ /// Stream for the bounded window aggregation plan.
+ pub struct BoundedWindowAggStream {
+     schema: SchemaRef,
+@@ -1877,7 +1913,7 @@
+         builder::{Int64Builder, UInt64Builder},
+     };
+     use arrow::compute::{SortOptions, concat_batches};
+-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
++    use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, UInt64Type};
+     use datafusion_common::test_util::batches_to_string;
+     use datafusion_common::{Result, ScalarValue, exec_datafusion_err};
+     use datafusion_execution::config::SessionConfig;
+@@ -2330,7 +2366,126 @@
+         ");
+         Ok(())
+     }
++
++    /// One logical NULL inside a nested PARTITION BY value can be a null
++    /// dictionary key or a key that references a null value, and each batch can
++    /// have its own dictionary. None of that may split a partition.
++    #[tokio::test]
++    async fn bounded_window_nested_dictionary_partition_keys() -> Result<()> {
++        use arrow::array::{
++            ArrayRef, DictionaryArray, Int8Array, Int32Array, ListArray, ListViewArray,
++            StructArray,
++        };
++        use arrow::buffer::OffsetBuffer;
++        use arrow::datatypes::Int8Type;
+ 
++        let dict =
++            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
++        let item = Arc::new(Field::new("item", dict, true));
++        // Each row is [child]
++        let list = |keys: Vec<Option<i8>>, values: Vec<Option<i32>>| {
++            let offsets = OffsetBuffer::from_lengths(vec![1; keys.len()]);
++            let child = DictionaryArray::<Int8Type>::try_new(
++                Int8Array::from(keys),
++                Arc::new(Int32Array::from(values)),
++            )?;
++            let list = ListArray::new(Arc::clone(&item), offsets, Arc::new(child), None);
++            Ok::<ArrayRef, arrow::error::ArrowError>(Arc::new(list))
++        };
++        // Rows: [NULL], [NULL], [9] | [NULL], [9]
++        let lists = [
++            list(vec![None, Some(0), Some(1)], vec![None, Some(9)])?,
++            list(vec![Some(1), Some(0)], vec![Some(9), None])?,
++        ];
++        let structs = lists.clone().map(|list| {
++            let field = Arc::new(Field::new("l", list.data_type().clone(), true));
++            Arc::new(StructArray::from(vec![(field, list)])) as ArrayRef
++        });
++
++        // A view can revisit earlier and overlapping sections of a child.
++        // The second batch also reverses the dictionary indices.
++        let view =
++            |keys: Vec<Option<i8>>, values: Vec<Option<i32>>, offsets: Vec<i32>| {
++                let child = DictionaryArray::<Int8Type>::try_new(
++                    Int8Array::from(keys),
++                    Arc::new(Int32Array::from(values)),
++                )?;
++                let sizes = vec![1; offsets.len()];
++                let array = ListViewArray::new(
++                    Arc::clone(&item),
++                    offsets.into(),
++                    sizes.into(),
++                    Arc::new(child),
++                    None,
++                );
++                Ok::<ArrayRef, arrow::error::ArrowError>(Arc::new(array))
++            };
++        let views = [
++            view(
++                vec![Some(0), Some(1), None],
++                vec![None, Some(9)],
++                vec![2, 0, 1],
++            )?,
++            view(vec![Some(0), Some(1)], vec![Some(9), None], vec![1, 0])?,
++        ];
++
++        for keys in [lists, structs, views] {
++            let schema = Arc::new(Schema::new(vec![Field::new(
++                "pk",
++                keys[0].data_type().clone(),
++                true,
++            )]));
++            let [first, second] = keys.map(|keys| {
++                RecordBatch::try_new(Arc::clone(&schema), vec![keys]).unwrap()
++            });
++            // For Sorted, the first batch ends in the partition that continues.
++            let sorted = [first.slice(0, 2), second.slice(0, 1)];
++            for (mode, batches, expected) in [
++                (
++                    InputOrderMode::Linear,
++                    vec![first, second],
++                    vec![1, 2, 1, 3, 2],
++                ),
++                (InputOrderMode::Sorted, sorted.to_vec(), vec![1, 2, 3]),
++            ] {
++                let mut input =
++                    TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?;
++                if mode == InputOrderMode::Sorted {
++                    let pk = PhysicalSortExpr::new_default(col("pk", &schema)?);
++                    input = input.try_with_sort_information(vec![[pk].into()])?;
++                }
++                let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
++                let count = create_window_expr(
++                    &WindowFunctionDefinition::AggregateUDF(count_udaf()),
++                    "count".to_string(),
++                    &[Arc::new(Literal::new(ScalarValue::Int64(Some(1))))],
++                    &[col("pk", &schema)?],
++                    &[],
++                    Arc::new(WindowFrame::new_bounds(
++                        WindowFrameUnits::Rows,
++                        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
++                        WindowFrameBound::CurrentRow,
++                    )),
++                    Arc::clone(&schema),
++                    false,
++                    false,
++                    None,
++                )?;
++                let plan = BoundedWindowAggExec::try_new(
++                    vec![count],
++                    input,
++                    mode.clone(),
++                    true,
++                )?;
++                let batches = collect(plan.execute(0, task_context())?).await?;
++                let output = concat_batches(&batches[0].schema(), &batches)?;
++                let counts = output.column(1).as_primitive::<Int64Type>();
++                assert_eq!(counts.values(), &expected, "{mode:?}");
++            }
++        }
++        Ok(())
++    }
++
+     // In `Linear` mode, a partition may receive no new rows for several
+     // input batches while other partitions keep growing. Once all of a
+     // partition's buffered rows have results, the evaluation sweep skips

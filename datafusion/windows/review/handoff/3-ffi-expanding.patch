@@ -1,0 +1,112 @@
+diff --git a/datafusion/ffi/src/udaf/mod.rs b/datafusion/ffi/src/udaf/mod.rs
+index aaa6713..baacc2a 100644
+--- a/datafusion/ffi/src/udaf/mod.rs
++++ b/datafusion/ffi/src/udaf/mod.rs
+@@ -141,6 +141,14 @@ pub struct FFI_AggregateUDF {
+     /// FFI equivalent to [`AggregateUDF::distinct_handling`]
+     pub distinct_handling:
+         unsafe extern "C" fn(udaf: &FFI_AggregateUDF) -> FFI_DistinctHandling,
++
++    /// FFI equivalent to [`AggregateUDF::create_expanding_accumulator`]
++    pub create_expanding_accumulator: unsafe extern "C" fn(
++        udaf: &FFI_AggregateUDF,
++        args: FFI_AccumulatorArgs,
++        needs_state: bool,
++    )
++        -> FFI_Result<FFI_Accumulator>,
+ }
+ 
+ unsafe impl Send for FFI_AggregateUDF {}
+@@ -211,6 +219,23 @@ unsafe extern "C" fn create_sliding_accumulator_fn_wrapper(
+     }
+ }
+ 
++unsafe extern "C" fn create_expanding_accumulator_fn_wrapper(
++    udaf: &FFI_AggregateUDF,
++    args: FFI_AccumulatorArgs,
++    needs_state: bool,
++) -> FFI_Result<FFI_Accumulator> {
++    unsafe {
++        let udaf = udaf.inner();
++
++        let accumulator_args = &sresult_return!(ForeignAccumulatorArgs::try_from(args));
++
++        sresult!(
++            udaf.create_expanding_accumulator(accumulator_args.into(), needs_state)
++                .map(FFI_Accumulator::from)
++        )
++    }
++}
++
+ unsafe extern "C" fn create_groups_accumulator_fn_wrapper(
+     udaf: &FFI_AggregateUDF,
+     args: FFI_AccumulatorArgs,
+@@ -412,6 +437,7 @@ impl From<Arc<AggregateUDF>> for FFI_AggregateUDF {
+             library_marker_id: crate::get_library_marker_id,
+             supports_null_handling_clause: supports_null_handling_clause_fn_wrapper,
+             distinct_handling: distinct_handling_fn_wrapper,
++            create_expanding_accumulator: create_expanding_accumulator_fn_wrapper,
+         }
+     }
+ }
+@@ -585,6 +611,22 @@ impl AggregateUDFImpl for ForeignAggregateUDF {
+         }
+     }
+ 
++    fn create_expanding_accumulator(
++        &self,
++        args: AccumulatorArgs,
++        needs_state: bool,
++    ) -> Result<Box<dyn Accumulator>> {
++        let args = args.try_into()?;
++        unsafe {
++            df_result!((self.udaf.create_expanding_accumulator)(
++                &self.udaf,
++                args,
++                needs_state
++            ))
++            .map(<Box<dyn Accumulator>>::from)
++        }
++    }
++
+     fn with_beneficial_ordering(
+         self: Arc<Self>,
+         beneficial_ordering: bool,
+@@ -908,6 +950,37 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn test_expanding_accumulator_matches_sliding() -> Result<()> {
++        let foreign_udaf = create_test_foreign_udaf(Sum::new())?;
++
++        let schema = Schema::new(vec![Field::new("a", DataType::Float64, true)]);
++        let acc_args = AccumulatorArgs {
++            return_field: Field::new("f", DataType::Float64, true).into(),
++            schema: &schema,
++            expr_fields: &[Field::new("a", DataType::Float64, true).into()],
++            ignore_nulls: true,
++            order_bys: &[],
++            is_reversed: false,
++            name: "round_trip",
++            is_distinct: false,
++            exprs: &[col("a", &schema)?],
++        };
++
++        // Dropping back to the ordinary accumulator here would return 0, and
++        // the result of a running SUM would depend on the direction of the plan.
++        for needs_state in [false, true] {
++            let mut expanding = foreign_udaf
++                .create_expanding_accumulator(acc_args.clone(), needs_state)?;
++            expanding.update_batch(&[create_array!(Float64, vec![1., 1e20, -1e20])])?;
++            assert_eq!(expanding.evaluate()?, ScalarValue::Float64(Some(1.)));
++            if needs_state {
++                assert_eq!(expanding.state()?, vec![ScalarValue::Float64(Some(1.))]);
++            }
++        }
++        Ok(())
++    }
++
+     fn test_round_trip_order_sensitivity(sensitivity: AggregateOrderSensitivity) {
+         let ffi_sensitivity: FFI_AggregateOrderSensitivity = sensitivity.into();
+         let round_trip_sensitivity: AggregateOrderSensitivity = ffi_sensitivity.into();

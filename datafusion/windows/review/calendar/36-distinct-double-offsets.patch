@@ -1,0 +1,44 @@
+diff --git a/datafusion/optimizer/src/analyzer/type_coercion.rs b/datafusion/optimizer/src/analyzer/type_coercion.rs
+index c530537..b7f8672 100644
+--- a/datafusion/optimizer/src/analyzer/type_coercion.rs
++++ b/datafusion/optimizer/src/analyzer/type_coercion.rs
+@@ -1690,6 +1690,12 @@ fn round_frame_offsets(
+     // the input too. On a scale -8 key, 1.25 is only 0.0000000125 of a
+     // step, but changing it to zero admits every peer of the current row.
+     let scale = decimal_scale(key_type).unwrap_or(0);
++    // Two distinct doubles may both be exactly representable as singles.
++    // Keep their declared precision when comparing the ends of a frame.
++    let distinct_doubles = matches!(
++        offsets,
++        [Some(ScalarValue::Float64(Some(a))), Some(ScalarValue::Float64(Some(b)))] if a != b
++    );
+     let decimal_text = |v: f64, low: f64, high: f64, digits: u32, decimals: i32| {
+         if v.fract() == 0.0 {
+             return ScalarValue::from(format!("{v:.0}"));
+@@ -1707,7 +1713,9 @@ fn round_frame_offsets(
+                 // Float32 noise around a fraction such as 0.1. Do not use
+                 // that larger allowance to snap to an exact Float32 key.
+                 let single = digits == f32::DIGITS
+-                    || (f64::from(v as f32) == v && f64::from(x as f32) != x);
++                    || (!distinct_doubles
++                        && f64::from(v as f32) == v
++                        && f64::from(x as f32) != x);
+                 let limit = if single { 1e-6 } else { 1e-12 };
+                 if (x - v).abs() <= limit * v.abs() {
+                     return text.into();
+@@ -2871,6 +2879,15 @@ mod test {
+                 coerce(&equal_key, Preceding(far.clone()), Preceding(near.clone()))?;
+             assert!(matches!(b, Following(_)));
+         }
++        // Adjacent binary32 values explicitly supplied as doubles still
++        // have an order, even if both are close to 10.2.
++        let coarse_key = DataType::Decimal128(20, -1);
++        let a = ScalarValue::from(10.0_f64 + 209_717.0 / 1_048_576.0);
++        let b = ScalarValue::from(10.0_f64 + 209_718.0 / 1_048_576.0);
++        let (_, end) = coerce(&coarse_key, Preceding(a.clone()), Preceding(b.clone()))?;
++        assert!(matches!(end, Preceding(_)));
++        let (_, end) = coerce(&coarse_key, Preceding(b), Preceding(a))?;
++        assert!(matches!(end, Following(_)));
+         // Two calculations of the same offset are not in the wrong order
+         let same = [1.2 - 1.0, 0.2].map(ScalarValue::from);
+         for [far, near] in [[&same[0], &same[1]], [&same[1], &same[0]]] {
