@@ -1,0 +1,24 @@
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute)
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+UnitTests/Physics/CollideShapeTests.cpp:27:
+TEST SUITE: CollideShapeTests
+TEST CASE:  TestCapsuleAlongBoxEdge
+
+UnitTests/Physics/CollideShapeTests.cpp:44: SUCCESS: CHECK( collector.HadHit() ) is correct!
+  values: CHECK( true )
+
+UnitTests/UnitTestFramework.h:32: SUCCESS: CHECK( diff <= inTolerance ) is correct!
+  values: CHECK( 0.000214934 <= 0.001 )
+  logged: inLHS := 1.49979
+          inRHS := 1.5
+          diff := 0.000214934
+
+UnitTests/Physics/CollideShapeTests.cpp:44: ERROR: CHECK( collector.HadHit() ) is NOT correct!
+  values: CHECK( false )
+
+===============================================================================
+[doctest] test cases: 1 | 0 passed | 1 failed | 692 skipped
+[doctest] assertions: 3 | 2 passed | 1 failed |
+[doctest] Status: FAILURE!

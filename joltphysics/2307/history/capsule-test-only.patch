@@ -1,0 +1,35 @@
+diff --git a/UnitTests/Physics/CollideShapeTests.cpp b/UnitTests/Physics/CollideShapeTests.cpp
+--- a/UnitTests/Physics/CollideShapeTests.cpp
++++ b/UnitTests/Physics/CollideShapeTests.cpp
+@@ -22,6 +22,31 @@
+ 
+ TEST_SUITE("CollideShapeTests")
+ {
++	// A quarter-turned capsule runs along the lower Y/Z edge. Its axis is
++	// within a few float steps of that edge, so depth must be close to the radius.
++	TEST_CASE("TestCapsuleAlongBoxEdge")
++	{
++		BoxShape box(Vec3(0.25f, 1.5f, 1.0f), 0.0f);
++		box.SetEmbedded();
++		CapsuleShape capsule(1.0f, 1.5f);
++		capsule.SetEmbedded();
++		const Mat44 b = Mat44::sTranslation(Vec3(0, 1.5f - FLT_EPSILON, 1.0f + FLT_EPSILON));
++		const Mat44 c = Mat44::sRotation(Quat(0, 0, -0.70710677f, 0.70710677f));
++
++		for (bool reverse : { false, true })
++		{
++			ClosestHitCollisionCollector<CollideShapeCollector> collector;
++			if (reverse)
++				CollisionDispatch::sCollideShapeVsShape(&capsule, &box, Vec3::sOne(), Vec3::sOne(), c, b, SubShapeIDCreator(), SubShapeIDCreator(), CollideShapeSettings(), collector);
++			else
++				CollisionDispatch::sCollideShapeVsShape(&box, &capsule, Vec3::sOne(), Vec3::sOne(), b, c, SubShapeIDCreator(), SubShapeIDCreator(), CollideShapeSettings(), collector);
++
++			CHECK(collector.HadHit());
++			if (collector.HadHit())
++				CHECK_APPROX_EQUAL(collector.mHit.mPenetrationDepth, 1.5f, 1.0e-3f);
++		}
++	}
++
+ 	// Compares CollideShapeResult for two spheres with given positions and radii
+ 	static void sCompareCollideShapeResultSphere(Vec3Arg inPosition1, float inRadius1, Vec3Arg inPosition2, float inRadius2, const CollideShapeResult &inResult)
+ 	{

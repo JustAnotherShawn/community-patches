@@ -1,0 +1,4 @@
+end points and rotations: 24192 checks, 0 wrong
+mirrored scale: 112 checks, 0 wrong
+stored hits: 12 checks, 0 wrong
+total 24316 checks, 0 wrong

@@ -1,0 +1,15 @@
+point         size     1 m: n    4834 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 1.08e-06 m
+point         size    10 m: n    3168 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 1.41e-06 m
+point         size   100 m: n    2165 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 9.57e-06 m
+point         size  1000 m: n    1924 | real gap called touching    121, over 1 cm     0, over 10 cm    0, largest 0.000865 m (1/2105513 of the size) | distance off >1 mm     0 worst 9.28e-05 m
+point         size  4000 m: n    1792 | real gap called touching    274, over 1 cm     0, over 10 cm    0, largest 0.00411 m (1/1755812 of the size) | distance off >1 mm     0 worst 0.000295 m
+small box     size     1 m: n    5180 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 1.9e-06 m
+small box     size    10 m: n    3315 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 2.48e-06 m
+small box     size   100 m: n    2197 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 1.02e-05 m
+small box     size  1000 m: n    1970 | real gap called touching     88, over 1 cm     0, over 10 cm    0, largest 0.000886 m (1/2055343 of the size) | distance off >1 mm     0 worst 0.000181 m
+small box     size  4000 m: n    1908 | real gap called touching    205, over 1 cm     0, over 10 cm    0, largest 0.00307 m (1/2355069 of the size) | distance off >1 mm     3 worst 0.00259 m
+edge segment  size     1 m: n    5197 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 2.31e-06 m
+edge segment  size    10 m: n    3338 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 2.49e-06 m
+edge segment  size   100 m: n    2148 | real gap called touching      0, over 1 cm     0, over 10 cm    0, largest 0 m (1/0 of the size) | distance off >1 mm     0 worst 1.02e-05 m
+edge segment  size  1000 m: n    1891 | real gap called touching    100, over 1 cm     0, over 10 cm    0, largest 0.00123 m (1/1481047 of the size) | distance off >1 mm     0 worst 0.000133 m
+edge segment  size  4000 m: n    1804 | real gap called touching    246, over 1 cm     0, over 10 cm    0, largest 0.0038 m (1/1898885 of the size) | distance off >1 mm     0 worst 0.000966 m

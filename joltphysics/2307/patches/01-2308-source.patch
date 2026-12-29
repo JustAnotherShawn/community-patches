@@ -1,0 +1,146 @@
+diff --git a/Jolt/Geometry/EPAConvexHullBuilder.h b/Jolt/Geometry/EPAConvexHullBuilder.h
+index 4df8d7e..7d35bf8 100644
+--- a/Jolt/Geometry/EPAConvexHullBuilder.h
++++ b/Jolt/Geometry/EPAConvexHullBuilder.h
+@@ -505,10 +505,10 @@ private:
+ 				Triangle *n = e.mNeighbourTriangle;
+ 				if (n != nullptr && !n->mRemoved)
+ 				{
+-					// Check if vertex is on the front side of this triangle
+-					if (n->IsFacing(inVertex))
++					// Remove visible triangles and any adjacent zero-area triangles. A collinear triangle
++					// has no front side and can split the horizon if left between two visible triangles.
++					if (n->IsFacing(inVertex) || n->mNormal == Vec3::sZero())
+ 					{
+-						// Vertex on front, this triangle needs to be removed
+ 						n->mRemoved = true;
+ 
+ 						// Add element to the stack of elements to visit
+diff --git a/Jolt/Geometry/EPAPenetrationDepth.h b/Jolt/Geometry/EPAPenetrationDepth.h
+index 086fcc7..431ff6a 100644
+--- a/Jolt/Geometry/EPAPenetrationDepth.h
++++ b/Jolt/Geometry/EPAPenetrationDepth.h
+@@ -306,8 +306,9 @@ public:
+ 		hull.DrawLabel("Main algorithm");
+ #endif
+ 
+-		// Current closest distance to origin
++		// Best support distance and the upper bound for triangles to consider
+ 		float closest_dist_sq = FLT_MAX;
++		float max_triangle_dist_sq = FLT_MAX;
+ 
+ 		// Remember last good triangle
+ 		Triangle *last = nullptr;
+@@ -338,15 +339,10 @@ public:
+ 				t->mCentroid.GetX(), t->mCentroid.GetY(), t->mCentroid.GetZ(),
+ 				t->mNormal.GetX(), t->mNormal.GetY(), t->mNormal.GetZ());
+ #endif
+-			// Check if next triangle is further away than closest point, we've found the closest point
+-			if (t->mClosestLenSq >= closest_dist_sq)
++			// No remaining triangle can improve the result
++			if (t->mClosestLenSq >= max_triangle_dist_sq)
+ 				break;
+ 
+-			// Replace last good with this triangle
+-			if (last != nullptr)
+-				hull.FreeTriangle(last);
+-			last = t;
+-
+ 			// Add support point in direction of normal of the plane
+ 			// Note that the article uses the closest point between the origin and plane, but this always has the exact same direction as the normal (if the origin is behind the plane)
+ 			// and this way we do less calculations and lose less precision
+@@ -376,8 +372,18 @@ public:
+ 			hull.DrawState();
+ #endif
+ 
+-			// If the error became small enough, we've converged
+-			if (dist_sq - t->mClosestLenSq < t->mClosestLenSq * inTolerance)
++			// A face at the support distance can be the converged solution. If it hasn't converged
++			// and is already at or beyond the bound, keep the previous triangle.
++			bool converged = dist_sq - t->mClosestLenSq < t->mClosestLenSq * inTolerance;
++			if (t->mClosestLenSq >= closest_dist_sq && !converged)
++				break;
++
++			// Replace last good with this triangle
++			if (last != nullptr)
++				hull.FreeTriangle(last);
++			last = t;
++
++			if (converged)
+ 			{
+ #ifdef JPH_EPA_PENETRATION_DEPTH_DEBUG
+ 				Trace("Converged");
+@@ -385,8 +391,10 @@ public:
+ 				break;
+ 			}
+ 
+-			// Keep track of the minimum distance
++			// Allow for rounding when a new triangle lies at the best support distance.
++			// Pruning it can leave us with an interior triangle and the wrong contact normal.
+ 			closest_dist_sq = min(closest_dist_sq, dist_sq);
++			max_triangle_dist_sq = closest_dist_sq * (1.0f + inTolerance);
+ 
+ 			// If the triangle thinks this point is not front facing, we've reached numerical precision and we're done
+ 			if (!t->IsFacing(w))
+@@ -399,7 +407,7 @@ public:
+ 
+ 			// Add point to hull
+ 			EPAConvexHullBuilder::NewTriangles new_triangles;
+-			if (!hull.AddPoint(t, new_index, closest_dist_sq, new_triangles))
++			if (!hull.AddPoint(t, new_index, max_triangle_dist_sq, new_triangles))
+ 			{
+ #ifdef JPH_EPA_PENETRATION_DEPTH_DEBUG
+ 				Trace("Could not add point");
+diff --git a/UnitTests/Physics/CollideShapeTests.cpp b/UnitTests/Physics/CollideShapeTests.cpp
+index bf1805a..4f1e287 100644
+--- a/UnitTests/Physics/CollideShapeTests.cpp
++++ b/UnitTests/Physics/CollideShapeTests.cpp
+@@ -180,6 +180,48 @@ TEST_SUITE("CollideShapeTests")
+ 		CHECK(position_b_collector.mWasHit);
+ 	}
+ 
++	static void sCheckBoxSpherePenetration(Vec3Arg inBoxPosition, Vec3Arg inExpectedAxis)
++	{
++		BoxShape box(Vec3::sOne(), 0.0f);
++		box.SetEmbedded();
++		SphereShape sphere(1.0f);
++		sphere.SetEmbedded();
++		const Mat44 box_transform = Mat44::sTranslation(inBoxPosition);
++
++		// Check both shape orders, expressing the result as the direction to move the sphere.
++		for (bool reverse : { false, true })
++		{
++			ClosestHitCollisionCollector<CollideShapeCollector> collector;
++			if (reverse)
++				CollisionDispatch::sCollideShapeVsShape(&sphere, &box, Vec3::sOne(), Vec3::sOne(), Mat44::sIdentity(), box_transform, SubShapeIDCreator(), SubShapeIDCreator(), CollideShapeSettings(), collector);
++			else
++				CollisionDispatch::sCollideShapeVsShape(&box, &sphere, Vec3::sOne(), Vec3::sOne(), box_transform, Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), CollideShapeSettings(), collector);
++
++			CHECK(collector.HadHit());
++			if (collector.HadHit())
++			{
++				CollideShapeResult hit = reverse? collector.mHit.Reversed() : collector.mHit;
++				CHECK_APPROX_EQUAL(hit.mPenetrationDepth, 2.0f - inBoxPosition.Abs().ReduceMax(), 1.0e-3f);
++				CHECK_APPROX_EQUAL(hit.mPenetrationAxis.Normalized(), inExpectedAxis, 1.0e-3f);
++				CHECK_APPROX_EQUAL(hit.mContactPointOn2, -inExpectedAxis, 1.0e-3f);
++			}
++		}
++	}
++
++	// Adding a point collinear with an edge of the GJK simplex can split the horizon
++	// and make EPA terminate on an interior face, with a contact at the sphere center.
++	TEST_CASE("TestBoxSphereCollinearEPAEdge")
++	{
++		sCheckBoxSpherePenetration(Vec3(0.625f, 0.5f, 0.125f), -Vec3::sAxisX());
++	}
++
++	// The nearest face can round to the current upper bound on the penetration depth.
++	// Returning the last expanded triangle instead gives a plausible depth but the wrong normal.
++	TEST_CASE("TestBoxSphereEPAUpperBound")
++	{
++		sCheckBoxSpherePenetration(Vec3(-0.1875f, -0.0625f, -0.625f), Vec3::sAxisZ());
++	}
++
+ 	// Test CollideShape function for a (scaled) sphere vs box
+ 	TEST_CASE("TestCollideShapeSphereVsBox")
+ 	{

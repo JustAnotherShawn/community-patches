@@ -1,0 +1,22 @@
+lens upper bound 0.4421862 um
+floor_um 5.00261 mode 0 winner lens depth_um 63.716252
+floor_um 5.00261 mode 1 winner floor depth_um 5.009784
+floor_um 5.00261 mode 2 winner lens depth_um 63.716252
+floor_um 5.00261 mode 3 winner lens depth_um 63.716252
+floor_um 10.00195 mode 0 winner lens depth_um 63.716252
+floor_um 10.00195 mode 1 winner floor depth_um 10.015077
+floor_um 10.00195 mode 2 winner lens depth_um 63.716252
+floor_um 10.00195 mode 3 winner lens depth_um 63.716252
+floor_um 20.00063 mode 0 winner lens depth_um 63.716252
+floor_um 20.00063 mode 1 winner floor depth_um 20.027908
+floor_um 20.00063 mode 2 winner lens depth_um 63.716252
+floor_um 20.00063 mode 3 winner lens depth_um 63.716252
+floor_um 39.99798 mode 0 winner lens depth_um 63.716252
+floor_um 39.99798 mode 1 winner floor depth_um 39.995091
+floor_um 39.99798 mode 2 winner lens depth_um 63.716252
+floor_um 39.99798 mode 3 winner lens depth_um 63.716252
+floor_um 80.00015 mode 0 winner lens depth_um 63.716252
+floor_um 80.00015 mode 1 winner floor depth_um 79.989622
+floor_um 80.00015 mode 2 winner floor depth_um 79.989622
+floor_um 80.00015 mode 3 winner floor depth_um 79.989622
+wrong winner 8 of 10

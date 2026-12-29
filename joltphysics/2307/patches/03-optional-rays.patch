@@ -1,0 +1,685 @@
+diff --git a/Jolt/Geometry/RayCylinder.h b/Jolt/Geometry/RayCylinder.h
+index cabed0680a22b22a61a331434d7a2c5e6c96a957..9b453cdb1b37d02b77e6768331f43b916f7fb9ac 100644
+--- a/Jolt/Geometry/RayCylinder.h
++++ b/Jolt/Geometry/RayCylinder.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <Jolt/Math/FindRoot.h>
++#include <Jolt/Geometry/RaySphere.h>
+ 
+ JPH_NAMESPACE_BEGIN
+ 
+@@ -16,36 +17,11 @@ JPH_NAMESPACE_BEGIN
+ /// @param inCylinderRadius Radius of the infinite cylinder
+ JPH_INLINE float RayCylinder(Vec3Arg inRayOrigin, Vec3Arg inRayDirection, float inCylinderRadius)
+ {
+-	// Remove Y component of ray to see of ray intersects with infinite cylinder
++	// Project off the Y axis and use the same stationary, boundary and grazing tests as for spheres.
+ 	UVec4 mask_y = UVec4(0, 0xffffffff, 0, 0);
+ 	Vec3 origin_xz = Vec3::sSelect(inRayOrigin, Vec3::sZero(), mask_y);
+-	float origin_xz_len_sq = origin_xz.LengthSq();
+-	float r_sq = Square(inCylinderRadius);
+-	if (origin_xz_len_sq > r_sq)
+-	{
+-		// Ray starts outside of the infinite cylinder
+-		// Solve: |RayOrigin_xz + fraction * RayDirection_xz|^2 = r^2 to find fraction
+-		Vec3 direction_xz = Vec3::sSelect(inRayDirection, Vec3::sZero(), mask_y);
+-		float a = direction_xz.LengthSq();
+-		float b = 2.0f * origin_xz.Dot(direction_xz);
+-		float c = origin_xz_len_sq - r_sq;
+-		float fraction1, fraction2;
+-		if (FindRoot(a, b, c, fraction1, fraction2) == 0)
+-			return FLT_MAX; // No intersection with infinite cylinder
+-
+-		// Get fraction corresponding to the ray entering the circle
+-		float fraction = min(fraction1, fraction2);
+-		if (fraction >= 0.0f)
+-			return fraction;
+-	}
+-	else
+-	{
+-		// Ray starts inside the infinite cylinder
+-		return 0.0f;
+-	}
+-
+-	// No collision
+-	return FLT_MAX;
++	Vec3 direction_xz = Vec3::sSelect(inRayDirection, Vec3::sZero(), mask_y);
++	return RaySphere(origin_xz, direction_xz, Vec3::sZero(), inCylinderRadius);
+ }
+ 
+ /// Test a ray against a cylinder centered around the origin with its axis along the Y axis and half height specified.
+diff --git a/Jolt/Geometry/RaySphere.h b/Jolt/Geometry/RaySphere.h
+index 93ad2682800b8ea9acf50d52c68d6c5ba0299386..cf7e563bbdf4aca36c73c4f512a4a6cd543d3741 100644
+--- a/Jolt/Geometry/RaySphere.h
++++ b/Jolt/Geometry/RaySphere.h
+@@ -8,6 +8,100 @@
+ 
+ JPH_NAMESPACE_BEGIN
+ 
++namespace RaySphereInternal
++{
++JPH_PRECISE_MATH_ON
++
++	// Preserve the errors from each multiply and add when two large
++	// geometric terms nearly cancel. Used at tangencies and near the start of a ray.
++	// Needs precise math, otherwise the compiler can remove the error terms (e.g. /fp:fast on MSVC).
++	struct CompensatedSum
++	{
++		void AddProduct(double inA, double inB)
++		{
++			// Force the product to round before the sum even with fast FP contraction.
++			const volatile double product = inA * inB;
++			const double next = mValue + product;
++			const double part = next - mValue;
++			mError += (mValue - (next - part)) + (product - part) + std::fma(inA, inB, -product);
++			// Renormalize the two parts before another product can cancel the high bits.
++			mValue = next + mError;
++			const double low = mValue - next;
++			mError = (next - (mValue - low)) + (mError - low);
++		}
++
++		double mValue = 0.0;
++		double mError = 0.0;
++	};
++
++JPH_PRECISE_MATH_OFF
++
++	// Use the constant term of the quadratic for a stationary ray or a root near zero.
++	inline double SurfaceTerm(DVec3Arg inStart, float inRadius)
++	{
++		const double r_sq = Square(double(inRadius));
++		const double value = inStart.LengthSq() - r_sq;
++		if (abs(value) > 1.0e-12 * r_sq)
++			return value;
++
++		CompensatedSum sum;
++		sum.AddProduct(-double(inRadius), double(inRadius));
++		for (uint i = 0; i < 3; ++i)
++			sum.AddProduct(inStart[i], inStart[i]);
++		return sum.mValue + sum.mError;
++	}
++
++	// Use |d|^2 r^2 - |s x d|^2 to preserve a small radius and distinguish grazing hits.
++	JPH_INLINE int GetRoots(DVec3Arg inStart, Vec3Arg inDirection, float inRadius, float &outMinFraction, float &outMaxFraction)
++	{
++		const DVec3 d(inDirection);
++		const double a = d.LengthSq();
++		if (a == 0.0)
++		{
++			if (SurfaceTerm(inStart, inRadius) > 0.0)
++				return 0;
++			outMinFraction = outMaxFraction = 0.0f;
++			return 1;
++		}
++
++		const DVec3 perpendicular = inStart.Cross(d);
++		const double radius_sq = a * Square(double(inRadius));
++		double det = radius_sq - perpendicular.LengthSq();
++		// Use the threshold only to select the calculation, never to force a tangent.
++		if (abs(det) <= 1.0e-12 * radius_sq)
++		{
++			const DVec3 scaled = double(inRadius) * d;
++			CompensatedSum sum;
++			for (uint i = 0; i < 3; ++i)
++			{
++				sum.AddProduct(scaled[i], scaled[i]);
++				sum.AddProduct(-perpendicular[i], perpendicular[i]);
++			}
++			det = sum.mValue + sum.mError;
++		}
++		if (det < 0.0)
++			return 0;
++
++		const double center = -inStart.Dot(d);
++		const double delta = Sqrt(det);
++		// Avoid cancellation near the surface. Scale by the radius because the
++		// root separation can also approach zero for a grazing ray.
++		if (det > 0.0 && Square(abs(center) - delta) <= 1.0e-12 * radius_sq)
++		{
++			const double q = center < 0.0? center - delta : center + delta;
++			const double small = SurfaceTerm(inStart, inRadius) / q;
++			outMinFraction = float(center < 0.0? q / a : small);
++			outMaxFraction = float(center < 0.0? small : q / a);
++		}
++		else
++		{
++			outMinFraction = float((center - delta) / a);
++			outMaxFraction = float((center + delta) / a);
++		}
++		return det == 0.0? 1 : 2;
++	}
++}
++
+ /// Tests a ray starting at inRayOrigin and extending infinitely in inRayDirection against a sphere,
+ /// @return FLT_MAX if there is no intersection, otherwise the fraction along the ray.
+ /// @param inRayOrigin Ray origin. If the ray starts inside the sphere, the returned fraction will be 0.
+@@ -16,29 +110,10 @@ JPH_NAMESPACE_BEGIN
+ /// @param inSphereRadius Radius of the sphere
+ JPH_INLINE float RaySphere(Vec3Arg inRayOrigin, Vec3Arg inRayDirection, Vec3Arg inSphereCenter, float inSphereRadius)
+ {
+-	// Solve: |RayOrigin + fraction * RayDirection - SphereCenter|^2 = SphereRadius^2 for fraction
+-	Vec3 center_origin = inRayOrigin - inSphereCenter;
+-	float a = inRayDirection.LengthSq();
+-	float b = 2.0f * inRayDirection.Dot(center_origin);
+-	float c = center_origin.LengthSq() - inSphereRadius * inSphereRadius;
+-	float fraction1, fraction2;
+-	if (FindRoot(a, b, c, fraction1, fraction2) == 0)
+-		return c <= 0.0f? 0.0f : FLT_MAX; // Return if origin is inside the sphere
+-
+-	// Sort so that the smallest is first
+-	if (fraction1 > fraction2)
+-		std::swap(fraction1, fraction2);
+-
+-	// Test solution with lowest fraction, this will be the ray entering the sphere
+-	if (fraction1 >= 0.0f)
+-		return fraction1; // Sphere is before the ray start
+-
+-	// Test solution with highest fraction, this will be the ray leaving the sphere
+-	if (fraction2 >= 0.0f)
+-		return 0.0f; // We start inside the sphere
+-
+-	// No solution
+-	return FLT_MAX;
++	float entry, exit;
++	if (RaySphereInternal::GetRoots(DVec3(inRayOrigin) - DVec3(inSphereCenter), inRayDirection, inSphereRadius, entry, exit) == 0 || exit < 0.0f)
++		return FLT_MAX;
++	return max(0.0f, entry);
+ }
+ 
+ /// Tests a ray starting at inRayOrigin and extending infinitely in inRayDirection against a sphere.
+@@ -53,44 +128,7 @@ JPH_INLINE float RaySphere(Vec3Arg inRayOrigin, Vec3Arg inRayDirection, Vec3Arg
+ /// If 1 intersection is returned outMinFraction will be equal to outMaxFraction
+ JPH_INLINE int RaySphere(Vec3Arg inRayOrigin, Vec3Arg inRayDirection, Vec3Arg inSphereCenter, float inSphereRadius, float &outMinFraction, float &outMaxFraction)
+ {
+-	// Solve: |RayOrigin + fraction * RayDirection - SphereCenter|^2 = SphereRadius^2 for fraction
+-	Vec3 center_origin = inRayOrigin - inSphereCenter;
+-	float a = inRayDirection.LengthSq();
+-	float b = 2.0f * inRayDirection.Dot(center_origin);
+-	float c = center_origin.LengthSq() - inSphereRadius * inSphereRadius;
+-	float fraction1, fraction2;
+-	switch (FindRoot(a, b, c, fraction1, fraction2))
+-	{
+-	case 0:
+-		if (c <= 0.0f)
+-		{
+-			// Origin inside sphere
+-			outMinFraction = outMaxFraction = 0.0f;
+-			return 1;
+-		}
+-		else
+-		{
+-			// Origin outside of the sphere
+-			return 0;
+-		}
+-		break;
+-
+-	case 1:
+-		// Ray is touching the sphere
+-		outMinFraction = outMaxFraction = fraction1;
+-		return 1;
+-
+-	default:
+-		// Ray enters and exits the sphere
+-
+-		// Sort so that the smallest is first
+-		if (fraction1 > fraction2)
+-			std::swap(fraction1, fraction2);
+-
+-		outMinFraction = fraction1;
+-		outMaxFraction = fraction2;
+-		return 2;
+-	}
++	return RaySphereInternal::GetRoots(DVec3(inRayOrigin) - DVec3(inSphereCenter), inRayDirection, inSphereRadius, outMinFraction, outMaxFraction);
+ }
+ 
+ JPH_NAMESPACE_END
+diff --git a/Jolt/Physics/Collision/CastSphereVsTriangles.cpp b/Jolt/Physics/Collision/CastSphereVsTriangles.cpp
+index 2f2c2581938603c93e16558463a00b0ffdbe7c9c..06294a638ff06db810844e8fe4608d8709985449 100644
+--- a/Jolt/Physics/Collision/CastSphereVsTriangles.cpp
++++ b/Jolt/Physics/Collision/CastSphereVsTriangles.cpp
+@@ -73,71 +73,86 @@ void CastSphereVsTriangles::AddHitWithActiveEdgeDetection(Vec3Arg inV0, Vec3Arg
+ 
+ // This is a simplified version of the ray cylinder test from: Real Time Collision Detection - Christer Ericson
+ // Chapter 5.3.7, page 194-197. Some conditions have been removed as we're not interested in hitting the caps of the cylinder.
+-// Note that the ray origin is assumed to be the origin here.
++// The endpoints are in scaled triangle space. Subtract the cast origin at the precision of the calculation.
+ float CastSphereVsTriangles::RayCylinder(Vec3Arg inRayDirection, Vec3Arg inCylinderA, Vec3Arg inCylinderB, float inRadius) const
+ {
+-	// Calculate cylinder axis
+-	Vec3 axis = inCylinderB - inCylinderA;
+-
+-	// Make ray start relative to cylinder side A (moving cylinder A to the origin)
+-	Vec3 start = -inCylinderA;
+-
+-	// Test if segment is fully on the A side of the cylinder
+-	float start_dot_axis = start.Dot(axis);
+-	float direction_dot_axis = inRayDirection.Dot(axis);
+-	float end_dot_axis = start_dot_axis + direction_dot_axis;
+-	if (start_dot_axis < 0.0f && end_dot_axis < 0.0f)
++	// Work in double even for short sweeps. A one-ULP gap at the edge can
++	// disappear when the squared radius is subtracted from the start distance.
++	const DVec3 edge = DVec3(inCylinderB) - DVec3(inCylinderA);
++	const DVec3 s = DVec3(mStart) - DVec3(inCylinderA);
++	const DVec3 d(inRayDirection);
++	const double edge_sq = edge.LengthSq();
++	const double start_dot_axis = s.Dot(edge);
++	const double direction_dot_axis = d.Dot(edge);
++	const double end_dot_axis = start_dot_axis + direction_dot_axis;
++	if ((start_dot_axis < 0.0 && end_dot_axis < 0.0) || (start_dot_axis > edge_sq && end_dot_axis > edge_sq))
+ 		return FLT_MAX;
+ 
+-	// Test if segment is fully on the B side of the cylinder
+-	float axis_len_sq = axis.LengthSq();
+-	if (start_dot_axis > axis_len_sq && end_dot_axis > axis_len_sq)
++	// For w = edge x direction, the distance between the lines is |s . w| / |w|.
++	const DVec3 w = edge.Cross(d);
++	const double w_sq = w.LengthSq();
++	// Any nonzero transverse motion can cross the edge, even during a nearly parallel cast.
++	if (w_sq == 0.0)
++		return FLT_MAX; // Parallel or degenerate. Initial overlap and vertices are tested separately.
++	const double r_sq = Square(double(inRadius));
++	const double radius_sq = w_sq * r_sq;
++	double disc = radius_sq - Square(s.Dot(w));
++	// Refine |w|^2 r^2 - (s . w)^2 near tangency. The dot can lose more
++	// precision than a sphere cast when the start is far along the edge.
++	if (abs(disc) <= 1.0e-10 * radius_sq)
++	{
++		RaySphereInternal::CompensatedSum len, dot, sum;
++		for (uint i = 0; i < 3; ++i)
++		{
++			len.AddProduct(w[i], w[i]);
++			dot.AddProduct(s[i], w[i]);
++		}
++		sum.AddProduct(len.mValue, r_sq);
++		sum.AddProduct(-dot.mValue, dot.mValue);
++		sum.AddProduct(len.mError, r_sq);
++		sum.AddProduct(-2.0 * dot.mValue, dot.mError);
++		sum.AddProduct(-dot.mError, dot.mError);
++		disc = sum.mValue + sum.mError;
++	}
++	if (disc < 0.0)
+ 		return FLT_MAX;
+ 
+-	// Calculate a, b and c, the factors for quadratic equation
+-	// We're basically solving the ray: x = start + direction * t
+-	// The closest point to x on the segment A B is: w = (x . axis) * axis / (axis . axis)
+-	// The distance between x and w should be radius: (x - w) . (x - w) = radius^2
+-	// Solving this gives the following:
+-	// a = (axis . axis) * (direction . direction) - (direction . axis)^2
+-	// b = (axis . axis) * (start . direction) - (direction . axis) * (start . axis)
+-	// c = (axis . axis) * (start . start - radius^2) - (start . axis)^2
+-	// We use the Binet-Cauchy identity: (u x v) . (u x w) = (u . u) * (v . w) - (u . v) * (u . w) to write these as cross products,
+-	// this greatly reduces cancellation when the ray is almost parallel to the axis because we first subtract and then square instead of square then subtract.
+-	Vec3 axis_cross_direction = axis.Cross(inRayDirection);
+-	Vec3 axis_cross_start = axis.Cross(start);
+-	float a = axis_cross_direction.LengthSq();
+-	if (a <= 1.0e-10f * axis_len_sq * inRayDirection.LengthSq()) // a = |axis|^2 * |direction|^2 * sin(angle)^2, so the tolerance needs to be relative. Use <= to also reject zero length edges / casts.
+-		return FLT_MAX; // Segment runs parallel to cylinder axis, stop processing, we will either hit at fraction = 0 or we'll hit a vertex
+-	float b = axis_cross_start.Dot(axis_cross_direction); // should be multiplied by 2, instead we'll divide a and c by 2 when we solve the quadratic equation
+-	float c = axis_cross_start.LengthSq() - axis_len_sq * Square(inRadius);
+-	float det = DifferenceOfProducts(b, b, a, c); // normally 4 * a * c but since both a and c need to be divided by 2 we lose the 4
+-	if (det < 0.0f)
+-		return FLT_MAX; // No solution to quadratic equation
+-
+-	// Solve fraction t where the ray hits the cylinder
+-	float t = -(b + Sqrt(det)) / a; // normally divided by 2 * a but since a should be divided by 2 we lose the 2
+-	if (t > 1.0f)
+-		return FLT_MAX; // Intersection lies outside segment
+-	if (t < 0.0f)
++	const double fraction = -(edge.Cross(s).Dot(w) + Sqrt(edge_sq * disc)) / w_sq;
++	if (fraction > 1.0)
++		return FLT_MAX;
++	if (fraction < 0.0)
+ 	{
+ 		// The edge was hit before the sweep. If the start touches the edge, this is less than the rounding error of the
+ 		// initial overlap test and we have a hit at the start.
+-		return c <= 0.0f && start_dot_axis >= 0.0f && start_dot_axis <= axis_len_sq? 0.0f : FLT_MAX;
++		const bool touching = start_dot_axis >= 0.0 && start_dot_axis <= edge_sq && edge.Cross(s).LengthSq() <= edge_sq * r_sq;
++		return touching? 0.0f : FLT_MAX;
+ 	}
+-	if (start_dot_axis + t * direction_dot_axis < 0.0f || start_dot_axis + t * direction_dot_axis > axis_len_sq)
+-		return FLT_MAX; // Intersection outside the end point of the cylinder, stop processing, we will possibly hit a vertex
+-	return t;
++	const double along = (s + fraction * d).Dot(edge);
++	return along >= 0.0 && along <= edge_sq? float(fraction) : FLT_MAX;
+ }
+ 
+ void CastSphereVsTriangles::Cast(Vec3Arg inV0, Vec3Arg inV1, Vec3Arg inV2, uint8 inActiveEdges, const SubShapeID &inSubShapeID2)
+ {
+-	// Keep the scaled vertices before subtracting the start of the cast.
++	// Keep the scaled vertices. Subtracting a distant origin in float can tilt the
++	// plane and change the apparent impact time for a nearly parallel sweep.
+ 	const Vec3 a = mScale * inV0, b = mScale * inV1, c = mScale * inV2;
+ 	Vec3 v0 = a - mStart;
+ 	Vec3 v1 = b - mStart;
+ 	Vec3 v2 = c - mStart;
+ 
++	if (mDirection.LengthSq() > 16.0f * Square(mRadius))
++	{
++		// Most triangles are missed by a clear margin. Compare the distance between the path and v0 with the size of the triangle,
++		// this doesn't need the double precision of the tests below. The margin is much bigger than the rounding errors.
++		const float max_edge_len = sqrt(max((v1 - v0).LengthSq(), (v2 - v0).LengthSq()));
++		const float max_distance = 1.0001f * (mRadius + max_edge_len) + 1.0e-5f * v0.Length();
++		// If either factor is tiny, the squared comparison can underflow and discard a real contact.
++		const float max_distance_sq = Square(max_distance);
++		const float travel_sq = mDirection.LengthSq();
++		if (min(max_distance_sq, travel_sq) >= Sqrt(FLT_MIN) && v0.Cross(mDirection).LengthSq() > max_distance_sq * travel_sq)
++			return;
++	}
++
+ 	// Even a short grazing cast can cross the plane. Compute both projections
+ 	// before narrowing to float, using the same plane for the initial contact.
+ 	const DVec3 vertex(a);
+@@ -207,14 +222,14 @@ void CastSphereVsTriangles::Cast(Vec3Arg inV0, Vec3Arg inV1, Vec3Arg inV2, uint8
+ 	}
+ 
+ 	// Test 3 edges
+-	float fraction = RayCylinder(mDirection, v0, v1, mRadius);
+-	fraction = min(fraction, RayCylinder(mDirection, v1, v2, mRadius));
+-	fraction = min(fraction, RayCylinder(mDirection, v2, v0, mRadius));
++	float fraction = RayCylinder(mDirection, a, b, mRadius);
++	fraction = min(fraction, RayCylinder(mDirection, b, c, mRadius));
++	fraction = min(fraction, RayCylinder(mDirection, c, a, mRadius));
+ 
+ 	// Test 3 vertices
+-	fraction = min(fraction, RaySphere(Vec3::sZero(), mDirection, v0, mRadius));
+-	fraction = min(fraction, RaySphere(Vec3::sZero(), mDirection, v1, mRadius));
+-	fraction = min(fraction, RaySphere(Vec3::sZero(), mDirection, v2, mRadius));
++	fraction = min(fraction, RaySphere(mStart, mDirection, a, mRadius));
++	fraction = min(fraction, RaySphere(mStart, mDirection, b, mRadius));
++	fraction = min(fraction, RaySphere(mStart, mDirection, c, mRadius));
+ 
+ 	// Check if we have a collision
+ 	JPH_ASSERT(fraction >= 0.0f);
+diff --git a/UnitTests/Physics/CastShapeTests.cpp b/UnitTests/Physics/CastShapeTests.cpp
+index 32c35dfd3cf60d780618aa2682536e65cb16fccd..2a3e4ee42cb76c9b7e424018f72b3166ec4cff38 100644
+--- a/UnitTests/Physics/CastShapeTests.cpp
++++ b/UnitTests/Physics/CastShapeTests.cpp
+@@ -1542,4 +1542,149 @@ TEST_SUITE("CastShapeTests")
+ 				CHECK_APPROX_EQUAL(collector.mHit.mFraction, 0.5f, 0.01f);
+ 			}
+ 	}
++
++	TEST_CASE("TestDistantSphereTangentToTriangleEdge")
++	{
++		// The edge on the Y axis is tangent to this sweep. The rest of the triangle lies farther away.
++		Ref<Shape> triangle = new TriangleShape(Vec3(0, -8, 0), Vec3(0, 8, 0), Vec3(8, 0, -6));
++		ShapeCastSettings settings;
++		settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
++		for (float radius : { std::nextafter(5.0f, 0.0f), 5.0f, std::nextafter(5.0f, 6.0f) })
++		{
++			Ref<Shape> sphere = new SphereShape(radius);
++			ShapeCast cast(sphere, Vec3::sOne(), Mat44::sTranslation(Vec3(-37, 0, -41)), Vec3(63, 0, 84));
++			ClosestHitCollisionCollector<CastShapeCollector> collector;
++			CollisionDispatch::sCastShapeVsShapeLocalSpace(cast, settings, triangle, Vec3::sOne(), ShapeFilter(), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), collector);
++			CHECK(collector.HadHit() == (radius >= 5.0f));
++			if (collector.HadHit() && radius >= 5.0f)
++			{
++				const float expected = float((55.0 - Sqrt(Square(double(radius)) - 25.0)) / 105.0);
++				CHECK_APPROX_EQUAL(collector.mHit.mFraction, expected, 1.0e-7f);
++			}
++		}
++	}
++
++	TEST_CASE("TestLongSphereCastTouchesFarVertex")
++	{
++		// The sphere only touches the vertex of the triangle that is closest to its path. Rotate the vertices so that each of them is the first one once.
++		const Vec3 vertices[] = { Vec3(0, 0, 0), Vec3(0, 3, 0.5f), Vec3(0, 2.5f, -0.5f) };
++		SphereShape sphere(0.25f);
++		sphere.SetEmbedded();
++		for (float length : { 20.0f, 200.0f, 2000.0f })
++			for (int first = 0; first < 3; ++first)
++				for (float distance : { 0.2499f, 0.2501f })
++				{
++					ShapeCast cast(&sphere, Vec3::sOne(), Mat44::sTranslation(Vec3(-0.5f * length, -distance, 0)), Vec3(length, 0, 0));
++					ShapeCastSettings settings;
++					settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
++					ClosestHitCollisionCollector<CastShapeCollector> collector;
++					SubShapeIDCreator id;
++					CastSphereVsTriangles helper(cast, settings, Vec3::sOne(), Mat44::sIdentity(), id, collector);
++					helper.Cast(vertices[first], vertices[(first + 1) % 3], vertices[(first + 2) % 3], 7, SubShapeID());
++					CHECK(collector.HadHit() == (distance < 0.25f));
++					if (collector.HadHit())
++						CHECK_APPROX_EQUAL(collector.mHit.mContactPointOn2, Vec3::sZero(), 1.0e-3f);
++				}
++	}
++
++	TEST_CASE("TestGrazingSphereTrianglePlane")
++	{
++		// Nearly parallel casts. The first touches the face after clearing the front edge.
++		// The second stays clear of the whole triangle. A rounded plane equation can
++		// report a late first impact or create a spurious face hit in the second case.
++		auto check = [](Vec3Arg inA, Vec3Arg inB, Vec3Arg inC, Vec3Arg inDirection, float inRadius, float inExpected)
++		{
++			SphereShape sphere(inRadius);
++			sphere.SetEmbedded();
++			ShapeCast cast(&sphere, Vec3::sOne(), Mat44::sIdentity(), inDirection);
++			ShapeCastSettings settings;
++			settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
++			ClosestHitCollisionCollector<CastShapeCollector> collector;
++			SubShapeIDCreator id;
++			CastSphereVsTriangles helper(cast, settings, Vec3::sOne(), Mat44::sIdentity(), id, collector);
++			helper.Cast(inA, inB, inC, 7, SubShapeID());
++			CHECK(collector.HadHit() == (inExpected >= 0.0f));
++			if (collector.HadHit() && inExpected >= 0.0f)
++				CHECK_APPROX_EQUAL(collector.mHit.mFraction, inExpected, 2.0e-6f);
++		};
++
++		check(Vec3(-205.838776f, -87.5071793f, -48.549736f), Vec3(-204.315247f, -89.9156418f, -50.5815353f), Vec3(-207.484955f, -90.3192902f, -50.5849648f),
++			Vec3(-410.580109f, -177.084641f, -97.9567642f), 0.341093093f, 0.500418521f);
++		check(Vec3(-136.34108f, 219.261047f, 44.4441452f), Vec3(-134.529419f, 220.879196f, 41.9243317f), Vec3(-136.654526f, 222.887039f, 43.213707f),
++			Vec3(-271.720978f, 439.512909f, 86.8820496f), 0.20651719f, -1.0f);
++
++		// The cast travels seven radii but starts within four radii of the edge line.
++		check(Vec3(-0.90827173f, 1.19285309f, -0.410209596f), Vec3(-0.903398633f, -1.59812009f, 1.70176697f), Vec3(-3.23132133f, 0.419446945f, 2.55041265f),
++			Vec3(-1.47008955f, 0.726562381f, 0.963542879f), 0.271709293f, -1.0f);
++
++		// A short sweep passes one ULP inside, exactly at, then one ULP outside the edge.
++		for (float z : { std::nextafter(1.0f, 0.0f), 1.0f, std::nextafter(1.0f, 2.0f) })
++		{
++			const float expected = z > 1.0f? -1.0f : float((2.0 - Sqrt(1.0 - Square(double(z)))) / 4.0);
++			check(Vec3(2, -2, -z), Vec3(2, 2, -z), Vec3(2, 0, -2), Vec3(4, 0, 0), 1.0f, expected);
++		}
++
++		// A nearly parallel cast can still cross the edge between both endpoints.
++		for (float travel : { 0.0001f, 0.00001f, 0.000001f })
++		{
++			constexpr float z = 0.6f;
++			const float y = 0.8f + 0.5f * travel;
++			const float expected = float((double(y) - Sqrt(1.0 - Square(double(z)))) / travel);
++			const Vec3 a(-1, -y, -z), b(11, -y, -z), c(5, -y, -2);
++			check(a, b, c, Vec3(10, -travel, 0), 1.0f, expected);
++			check(a, b, c, Vec3(10, 0, 0), 1.0f, -1.0f);
++			check(a, b, c, Vec3(10, travel, 0), 1.0f, -1.0f);
++		}
++
++		// A small component away from the edge keeps the sphere strictly outside.
++		check(Vec3(8, -2, -1), Vec3(8, 2, -1), Vec3(8, 0, -2), Vec3(16, 0, 0x1p-41f), 1.0f, -1.0f);
++
++		// At half travel the sphere is exactly tangent to the midpoint of the first edge.
++		check(Vec3(-1585081, -232658, -1935518), Vec3(-1528351, -272918, -1997738), Vec3(-1562714, -247972, -1960525),
++			Vec3(-3113544, -505944, -3933120), 204.0f, 0.5f);
++		check(Vec3(4272690, 495519, 4789), Vec3(4200420, 415219, 727489), Vec3(4204168, 493508, 317728),
++			Vec3(8477730, 869158, 728120), 21021.0f, 0.5f);
++	}
++
++	TEST_CASE("TestSphereSweepSmallScaleBound")
++	{
++		// The closest corner is sqrt(2) units from the ray. Squaring the cross product
++		// and the bound in float at this scale can round them in opposite directions.
++		constexpr float scale = 0x1p-40f;
++		SphereShape sphere(1.45f * scale);
++		sphere.SetEmbedded();
++		ShapeCast cast(&sphere, Vec3::sOne(), Mat44::sIdentity(), Vec3(36 * scale, 0, 0));
++		ShapeCastSettings settings;
++		settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
++		SubShapeIDCreator id;
++		for (float x : { 0.0f, 18.0f, 36.0f })
++		{
++			ClosestHitCollisionCollector<CastShapeCollector> collector;
++			CastSphereVsTriangles helper(cast, settings, Vec3::sOne(), Mat44::sIdentity(), id, collector);
++			helper.Cast(scale * Vec3(x, 1, 1), scale * Vec3(x, 1, 1.03125f), scale * Vec3(x, 1.03125f, 1), 7, SubShapeID());
++			CHECK(collector.HadHit());
++			if (collector.HadHit())
++				CHECK_APPROX_EQUAL(collector.mHit.mFraction, max(0.0f, (x - Sqrt(Square(1.45f) - 2.0f)) / 36.0f), 1.0e-6f);
++		}
++	}
++
++	TEST_CASE("TestSphereGrazesOffsetPlane")
++	{
++		// The point of closest approach to the horizontal plane is inside the triangle.
++		// Keep the original float inputs when computing the expected crossing time.
++		const Vec3 start(-150, 0.60005f, 0), direction(300, -0.0001f, 0);
++		constexpr float height = 0.1f, radius = 0.5f;
++		const float expected = float((double(height) + radius - double(start.GetY())) / direction.GetY());
++		SphereShape sphere(radius);
++		sphere.SetEmbedded();
++		ShapeCast cast(&sphere, Vec3::sOne(), Mat44::sTranslation(start), direction);
++		ShapeCastSettings settings;
++		ClosestHitCollisionCollector<CastShapeCollector> collector;
++		SubShapeIDCreator id;
++		CastSphereVsTriangles helper(cast, settings, Vec3::sOne(), Mat44::sIdentity(), id, collector);
++		helper.Cast(Vec3(-3, height, -4), Vec3(0, height, 4), Vec3(3, height, -4), 7, SubShapeID());
++		CHECK(collector.HadHit());
++		if (collector.HadHit())
++			CHECK_APPROX_EQUAL(collector.mHit.mFraction, expected, 1.0e-7f);
++	}
+ }
+diff --git a/UnitTests/Physics/RayShapeTests.cpp b/UnitTests/Physics/RayShapeTests.cpp
+index 82bdcdebdaccd2a1effa73995c2ddad4494c12b9..ceca9ca4016df3bd9733ffac01d61786b92f4a8d 100644
+--- a/UnitTests/Physics/RayShapeTests.cpp
++++ b/UnitTests/Physics/RayShapeTests.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "UnitTestFramework.h"
+ #include "PhysicsTestContext.h"
++#include <Jolt/Geometry/RaySphere.h>
++#include <Jolt/Geometry/RayCapsule.h>
+ #include <Jolt/Physics/Collision/RayCast.h>
+ #include <Jolt/Physics/Collision/CastResult.h>
+ #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+@@ -662,4 +664,122 @@ TEST_SUITE("RayShapeTests")
+ 		CHECK(hit.mBodyID.IsInvalid());
+ 		CHECK(hit.mFraction == 0.25f);
+ 	}
++
++	TEST_CASE("TestLongRayPrecision")
++	{
++		// The ray starts 300 m from a shape with a radius of half a meter and passes at 0.3 m from its center
++		const float radius = 0.5f, half_height = 0.5f;
++		UnitTestRandom random;
++		for (int i = 0; i < 100; ++i)
++		{
++			const Vec3 direction = Vec3::sRandom(random);
++			const Vec3 target = 0.3f * direction.GetNormalizedPerpendicular();
++			const Vec3 origin = target - 300.0f * direction;
++			const Vec3 ray = 600.0f * direction;
++
++			// Distance along the ray at which the sphere is hit
++			const float expected = 300.0f - Sqrt(Square(radius) - Square(0.3f));
++			CHECK_APPROX_EQUAL(600.0f * RaySphere(origin, ray, Vec3::sZero(), radius), expected, 2.0e-4f);
++
++			float min_fraction, max_fraction;
++			CHECK(RaySphere(origin, ray, Vec3::sZero(), radius, min_fraction, max_fraction) == 2);
++			CHECK_APPROX_EQUAL(600.0f * min_fraction, expected, 2.0e-4f);
++			CHECK_APPROX_EQUAL(600.0f * max_fraction, 600.0f - expected, 2.0e-4f);
++
++			// The hit on a capsule must be on its surface
++			const float fraction = RayCapsule(origin, ray, half_height, radius);
++			CHECK(fraction <= 1.0f);
++			const Vec3 point = origin + fraction * ray;
++			CHECK_APPROX_EQUAL((point - Vec3(0, Clamp(point.GetY(), -half_height, half_height), 0)).Length(), radius, 2.0e-4f);
++		}
++	}
++
++	TEST_CASE("TestDistantTangentAndNeighbours")
++	{
++		// At t = 11/21 the point (-4, 0, 3) lies exactly five units from the center.
++		const Vec3 start(-37, 0, -41), direction(63, 0, 84);
++		const float t = 11.0f / 21.0f;
++		const Vec3 zero = Vec3::sZero();
++		const float inner = std::nextafter(5.0f, 0.0f), outer = std::nextafter(5.0f, 6.0f);
++		float lo, hi;
++		CHECK(RaySphere(start, direction, zero, 5.0f, lo, hi) == 1);
++		CHECK(lo == t);
++		CHECK(hi == t);
++		CHECK(RaySphere(start, direction, zero, 5.0f) == t);
++		CHECK(RayCylinder(start, direction, 5.0f) == t);
++		CHECK(RayCapsule(start, direction, 1.0f, 5.0f) == t);
++		CHECK(RaySphere(start, direction, zero, inner, lo, hi) == 0);
++		CHECK(RayCylinder(start, direction, inner) == FLT_MAX);
++		CHECK(RaySphere(start, direction, zero, outer, lo, hi) == 2);
++		CHECK(lo < t);
++		CHECK(hi > t);
++		CHECK(RaySphere(start, -direction, zero, 5.0f) == FLT_MAX);
++		CHECK(RaySphere(start, -direction, zero, 5.0f, lo, hi) == 1);
++		CHECK(lo == -t);
++		CHECK(hi == -t);
++		CHECK(RaySphere(start, zero, zero, 5.0f) == FLT_MAX);
++		CHECK(RayCylinder(start, Vec3::sAxisY(), 5.0f) == FLT_MAX);
++
++		// A tangent in a general direction. The point (23, 54, 6) lies 59 units from the center and is perpendicular to (6, -9, 58).
++		// All inputs are exact but the terms of the discriminant need more bits than a double has.
++		const Vec3 general_start = Vec3(23, 54, 6) - 30001.0f * Vec3(6, -9, 58), general_direction = 60009.0f * Vec3(6, -9, 58);
++		CHECK(RaySphere(general_start, general_direction, zero, std::nextafter(59.0f, 0.0f), lo, hi) == 0);
++		CHECK(RaySphere(general_start, general_direction, zero, 59.0f, lo, hi) == 1);
++		CHECK_APPROX_EQUAL(lo, 30001.0f / 60009.0f, 1.0e-7f);
++		CHECK(hi == lo);
++		CHECK(RaySphere(general_start, general_direction, zero, std::nextafter(59.0f, 60.0f), lo, hi) == 2);
++
++		// At x = 0 the squared distance is 1 + 2^-40. This is a miss even though
++		// both the miss and the next two crossings are very close to tangency.
++		const Vec3 offset(-8, 1, 0x1p-20f), along(16, 0, 0);
++		CHECK(RaySphere(offset, along, zero, 1.0f, lo, hi) == 0);
++		CHECK(RaySphere(offset, along, zero, 1.0f) == FLT_MAX);
++		CHECK(RaySphere(Vec3(-8, 1, 0), Vec3(16, -0x1p-40f, 0), zero, 1.0f, lo, hi) == 2);
++		CHECK(lo < 0.5f);
++		CHECK(hi > 0.5f);
++		CHECK(RayCylinder(Vec3(-8, 0, 1), Vec3(16, 0, 0x1p-41f), 1.0f) == FLT_MAX);
++
++		// Each input is exactly representable. Contracting only one side of the
++		// discriminant can break this tangency even with double intermediates.
++		const Vec3 a = Vec3(-176000, 0, -143000) / 1024.0f;
++		const Vec3 b = Vec3(189000, 0, 252000) / 1024.0f;
++		CHECK(RaySphere(a, b, zero, 55000.0f / 1024.0f, lo, hi) == 1);
++		CHECK(lo == 44.0f / 63.0f);
++		CHECK(hi == lo);
++	}
++
++	TEST_CASE("TestNearRayGrazingAndStationary")
++	{
++		const Vec3 zero = Vec3::sZero(), direction(4, 0, 0);
++		const float outside = std::nextafter(1.0f, 2.0f), inside = std::nextafter(1.0f, 0.0f);
++		float lo, hi;
++
++		// The float quadratic rounds 4 + y^2 to 5 for all three values of y.
++		CHECK(RaySphere(Vec3(-2, outside, 0), direction, zero, 1.0f, lo, hi) == 0);
++		CHECK(RaySphere(Vec3(-2, outside, 0), direction, zero, 1.0f) == FLT_MAX);
++		CHECK(RaySphere(Vec3(-2, 1, 0), direction, zero, 1.0f, lo, hi) == 1);
++		CHECK(lo == 0.5f);
++		CHECK(hi == lo);
++		CHECK(RaySphere(Vec3(-2, inside, 0), direction, zero, 1.0f, lo, hi) == 2);
++		CHECK(lo < 0.5f);
++		CHECK(hi > 0.5f);
++		CHECK(RayCylinder(Vec3(-2, 0, outside), direction, 1.0f) == FLT_MAX);
++		CHECK(RayCapsule(Vec3(-2, 0, outside), direction, 1.0f, 1.0f) == FLT_MAX);
++
++		// A parallel ray has zero projected velocity. A start just beyond the
++		// cylinder remains outside even though x^2 + z^2 rounds to 1 in float.
++		CHECK(RayCylinder(Vec3(1, 0, 0x1p-20f), Vec3::sAxisY(), 1.0f) == FLT_MAX);
++		CHECK(RayCylinder(Vec3(1, 0, 0), Vec3::sAxisY(), 1.0f) == 0.0f);
++		CHECK(RaySphere(zero, zero, zero, 1.0f, lo, hi) == 1);
++		CHECK(lo == 0.0f);
++		CHECK(hi == lo);
++		CHECK(RaySphere(Vec3(inside, 0, 0), direction, zero, 1.0f) == 0.0f);
++		CHECK(RaySphere(Vec3(outside, 0, 0), direction, zero, 1.0f) == FLT_MAX);
++		CHECK(RaySphere(Vec3(-2, 1, 0), Vec3(2, 0, 0), zero, 1.0f) == 1.0f);
++
++		// Exactly on the sphere and moving almost tangentially away from it.
++		const Vec3 surface = Vec3(588954, 0, 812728) / 1048576.0f;
++		const Vec3 grazing = Vec3(-549384, 259240, 398131) / 1048576.0f;
++		CHECK(RaySphere(surface, grazing, zero, 1003690.0f / 1048576.0f) == 0.0f);
++	}
+ }

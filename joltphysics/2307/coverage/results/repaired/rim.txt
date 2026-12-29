@@ -1,0 +1,5 @@
+tol=0.0001 cases=10745 misses=0 ball_misses=0 nonzero_t=0 two_sided_misses=0 missed_with_negative_dot=0
+tol=0.001 cases=10745 misses=0 ball_misses=0 nonzero_t=0 two_sided_misses=0 missed_with_negative_dot=0
+tol=1e-05 cases=10745 misses=0 ball_misses=0 nonzero_t=0 two_sided_misses=0 missed_with_negative_dot=0
+tol=1e-06 cases=10745 misses=0 ball_misses=0 nonzero_t=0 two_sided_misses=0 missed_with_negative_dot=0
+tol=1e-07 cases=10745 misses=0 ball_misses=0 nonzero_t=0 two_sided_misses=0 missed_with_negative_dot=0

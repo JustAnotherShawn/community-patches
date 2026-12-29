@@ -1,0 +1,22 @@
+case                                      ns  allocations     bytes    hit
+tip of a cone, 8 sides (9 points)       1518         0.00         0    100
+tip of a cone, 16 sides (17 points)      2110         0.00         0    100
+tip of a cone, 17 sides (18 points)      2237         0.00         0    100
+tip of a cone, 32 sides (33 points)      3625         0.00         0    100
+tip of a cone, 64 sides (65 points)      7543         0.00         0    100
+tip of a cone, 128 sides (129 points)     20412         0.00         0    100
+tip of a cone, 250 sides (251 points)     52642         0.00         0    100
+rim of a prism, 8 sides (16 points)      2536         0.00         0    100
+rim of a prism, 16 sides (32 points)      3681         0.00         0    100
+rim of a prism, 17 sides (34 points)      4127         0.00         0    100
+rim of a prism, 32 sides (64 points)      5514         0.00         0    100
+rim of a prism, 64 sides (128 points)     10080         3.00      4096    100
+rim of a prism, 128 sides (256 points)     17377         4.00     10240    100
+rim of a prism, 250 sides (256 points)     18762         4.00     10112    100
+tip of a bipyramid, 8 sides (10 points)      1741         0.00         0    100
+tip of a bipyramid, 16 sides (18 points)      3324         0.00         0    100
+tip of a bipyramid, 17 sides (19 points)      3412         0.00         0    100
+tip of a bipyramid, 32 sides (34 points)      4513         0.00         0    100
+tip of a bipyramid, 64 sides (66 points)      8262         0.00         0    100
+tip of a bipyramid, 128 sides (130 points)     21700         0.00         0    100
+tip of a bipyramid, 250 sides (252 points)     54167         0.00         0    100

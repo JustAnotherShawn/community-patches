@@ -1,0 +1,8 @@
+FAIL unlimited expected=0.6665995121 actual=0.8780444264
+FAIL exact cap expected=0.6665995121 actual=0.8780444264
+FAIL unlimited expected=1.4375 actual=1.582373619
+FAIL exact cap expected=1.4375 actual=1.582373619
+FAIL unlimited expected=0.4375 actual=0.693862617
+FAIL exact cap expected=0.4375 actual=0.693862617
+FAIL unlimited expected=0.5 actual=0.7288689613
+FAIL exact cap expected=0.5 actual=0.7288689613

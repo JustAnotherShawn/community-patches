@@ -1,0 +1,7 @@
+axes 1281, projection 0.74615353 um, SAT 0.74615353 um
+floor reference 0.49918890 um
+mode 0 winner ridge depth 0.74622517 um
+mode 1 winner floor depth 261576.62272453 um
+mode 2 winner floor depth 261576.62272453 um
+mode 3 winner floor depth 261576.62272453 um
+wrong winner 2 of 2

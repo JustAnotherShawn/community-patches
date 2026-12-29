@@ -1,0 +1,4 @@
+===============================================================================
+[doctest] test cases:     820 |     820 passed | 0 failed | 0 skipped
+[doctest] assertions: 1359625 | 1359625 passed | 0 failed |
+[doctest] Status: SUCCESS!

@@ -1,0 +1,2 @@
+order=0 inside=30000 invalid_inside=0 outside=120000 false_zero=74236 invalid=0 inaccurate=1738 worst_m=0.691449574 loose_flags=75974 tight_flags=81357
+order=1 inside=30000 invalid_inside=0 outside=120000 false_zero=74299 invalid=0 inaccurate=1763 worst_m=0.584095724 loose_flags=76062 tight_flags=81312

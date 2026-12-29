@@ -1,0 +1,3 @@
+radius_delta=-1 rays=10752 sphere_mismatch=0 cylinder_mismatch=0 root_count_mismatch=0 travel_over_mm=0
+radius_delta=0 rays=10752 sphere_mismatch=0 cylinder_mismatch=0 root_count_mismatch=0 travel_over_mm=0
+radius_delta=1 rays=10752 sphere_mismatch=0 cylinder_mismatch=0 root_count_mismatch=0 travel_over_mm=0

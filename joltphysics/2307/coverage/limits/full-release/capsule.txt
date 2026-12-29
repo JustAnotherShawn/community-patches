@@ -1,0 +1,2 @@
+as written: queries 1734 lost 0 depth off >1 mm 0 (worst 0.000118 m) false hit 0
+rotated   : queries 20808 lost 0 depth off >1 mm 0 (worst 0.000304 m) false hit 0

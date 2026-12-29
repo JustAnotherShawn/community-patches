@@ -1,0 +1,2 @@
+build	box_t	box_dot	box_both_t	box_both_dot	sphere_t	sphere_dot	sphere_both_t	sphere_both_dot	closest_feature	plane_gap_m	q2_minus_r2_m2	box_first_depth_m	capsule_first_depth_m
+full-release	0.249994636	0.894427598	0.249994636	0.894427598	0	1	0	1	7	0	9.31322574615e-10	1.49999988	1.49999976

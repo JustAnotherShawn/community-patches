@@ -1,0 +1,5 @@
+Reference overlap (um) prism 0.905804 floor 20.000651
+prism        got prism fraction 0 depth_um 78.290715 signed_um -0.037505 target_Y 0.3000000119
+floor        got floor fraction 0 depth_um 19.967645 signed_um 19.967556 target_Y 0.2997671068
+prism first  got prism fraction 0 depth_um 78.290715 signed_um -0.037505 target_Y 0.3000000119
+floor first  got prism fraction 0 depth_um 78.290715 signed_um -0.037505 target_Y 0.3000000119

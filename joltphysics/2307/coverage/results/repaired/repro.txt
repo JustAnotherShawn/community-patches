@@ -1,0 +1,8 @@
+PASS unlimited expected=0.6665995121 actual=0.6665995121
+PASS exact cap expected=0.6665995121 actual=0.6665995121
+PASS unlimited expected=1.4375 actual=1.4375
+PASS exact cap expected=1.4375 actual=1.4375
+PASS unlimited expected=0.4375 actual=0.4375
+PASS exact cap expected=0.4375 actual=0.4375
+PASS unlimited expected=0.5 actual=0.5
+PASS exact cap expected=0.5 actual=0.5
