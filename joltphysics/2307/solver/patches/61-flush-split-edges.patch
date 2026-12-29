@@ -1,0 +1,167 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1286,6 +1286,7 @@
+ 				float				mSupportHeight;
+ 				float				mMinSupport = mSupportHeight;
+ 				float				mMaxSupport = mSupportHeight;
++				bool				mHasSupport = false;
+ 
+ 				void				Prune(Vec3Arg inNormal)
+ 				{
+@@ -1432,33 +1433,55 @@
+ 					if (support_height == FLT_MAX || down.Dot(world_space_normal) < 0.999999f)
+ 						mParallel = false;
+ 
+-					// A speculative hit on a receding edge can tilt a slider's support.
+-					// Only substitute the plane normal when the base is already flush
+-					// and all hits in this pair agree on a single level floor.
+-					if (support_height == FLT_MAX || inResult.mShape1Face.size() < 3)
+-						mFlush = false;
+-					if (mFlush)
++					// The closest axis to a rounded rim can point at the side of the tile.
++					// Test the actual base and top against gravity, not the two side faces.
++					bool supported = false;
++					if (mFlush && down != Vec3::sZero())
+ 					{
+ 						constexpr float cPlaneTolerance = 0.25f * cDefaultCollisionTolerance;
+-						const float alignment = down.Dot(world_space_normal);
+-						if (alignment >= 0.999999f)
+-							mSupported |= penetration_depth >= -cPlaneTolerance;
++						float height = support_height;
++						const Vec3 axis = inResult.mPenetrationAxis.Normalized();
++						supported = inResult.mPenetrationDepth >= -cPlaneTolerance && axis.Dot(down) >= 0.999999f;
++						auto on_plane = [down](const Shape::SupportingFace &inFace, float inHeight) {
++							if (inFace.size() < 3)
++								return false;
++							for (Vec3 v : inFace)
++								if (abs(v.Dot(down) - inHeight) > cPlaneTolerance)
++									return false;
++							return true;
++						};
++						if (support_height != FLT_MAX && on_plane(inResult.mShape1Face, support_height) && on_plane(inResult.mShape2Face, support_height))
++						{
++							mFlush = supported || inResult.mPenetrationDepth < 0.0f;
++						}
++						else if (inResult.mPenetrationDepth < 0.0f && down.Dot(axis) < 0.9f)
++						{
++							SubShapeID remainder;
++							const Shape *leaf = mBody2->GetShape()->GetLeafShape(inResult.mSubShapeID2, remainder);
++							mFlush = leaf != nullptr && leaf->GetSubType() == EShapeSubType::Box && remainder.IsEmpty();
++							if (mFlush)
++							{
++								Shape::SupportingFace base, top;
++								const RVec3 offset = mBody1->GetCenterOfMassPosition();
++								mBody1->GetTransformedShape().GetSupportingFace(inResult.mSubShapeID1, -down, offset, base);
++								mBody2->GetTransformedShape().GetSupportingFace(inResult.mSubShapeID2, down, offset, top);
++								height = top.size() >= 3? top[0].Dot(down) : FLT_MAX;
++								mFlush = height != FLT_MAX && on_plane(base, height) && on_plane(top, height);
++							}
++						}
+ 						else
+-						{
+-							const Vec3 point = inResult.mContactPointOn1;
+-							const Vec3 offset = Vec3(mBody1->GetCenterOfMassPosition() - mBody2->GetCenterOfMassPosition());
+-							const Vec3 relative = mBody2->GetPointVelocityCOM(point + offset) - mBody1->GetPointVelocityCOM(point);
+-							if (penetration_depth >= 0.0f || alignment < 0.9999f || relative.Dot(world_space_normal - alignment * down) <= 0.0f)
+-								mFlush = false;
+-							mTrailing = true;
+-						}
+-						for (Vec3 v : inResult.mShape1Face)
+-							if (abs(down.Dot(v) - support_height) > cPlaneTolerance)
+-							{
+-								mFlush = false;
+-								break;
+-							}
++							mFlush = false;
++						// Keep even a tiny real step distinct from a level seam. Allow
++						// only transform round-off between independently computed tile tops.
++						if (mFloor == FLT_MAX)
++							mFloor = height;
++						else if (abs(height - mFloor) > 4.0f * FLT_EPSILON * max(1.0f, abs(mFloor)))
++							mFlush = false;
++						mSupported |= supported;
++						mOblique |= !supported && down.Dot(world_space_normal) < 0.999999f;
+ 					}
++					else
++						mFlush = false;
+ 
+ 					// Check if we can add it to an existing manifold
+ 					Manifolds::iterator manifold;
+@@ -1534,6 +1557,8 @@
+ 						}
+ 					}
+ 
++					manifold->mHasSupport |= supported;
++
+ 					// Determine contact points
+ 					ManifoldBetweenTwoFaces(contact_point1, contact_point2, penetration_axis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold->mRelativeContactPointsOn1, manifold->mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, mBody1->GetCenterOfMassPosition()));
+ 
+@@ -1547,10 +1572,11 @@
+ 				const Body *		mBody2;
+ 				float				mDeltaTime;
+ 				bool				mValidateBodyPair = true;
++				float				mFloor = FLT_MAX;
+ 				bool				mFlush = true;
+ 				bool				mParallel = true;
+ 				bool				mSupported = false;
+-				bool				mTrailing = false;
++				bool				mOblique = false;
+ 				Manifolds			mManifolds;
+ 			};
+ 			ReductionCollideShapeCollector collector(this, body1, body2, inDeltaTime);
+@@ -1602,9 +1628,12 @@
+ 
+ 				// Wait until all hits have been collected. A later ramp or a second
+ 				// level must still get the ordinary average, whatever the hit order.
+-				if (collector.mFlush && collector.mSupported && collector.mTrailing && collector.mManifolds.size() == 1
+-					&& manifold.mMaxSupport - manifold.mMinSupport <= 0.25f * cDefaultCollisionTolerance)
++				if (collector.mFlush && collector.mSupported && collector.mOblique)
++				{
++					if (!manifold.mHasSupport)
++						continue;
+ 					manifold.mWorldSpaceNormal = mGravity.Normalized();
++				}
+ 				else
+ 					manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
+ 
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -2909,6 +2909,36 @@
+ 			}
+ 	}
+ 
++	TEST_CASE("TestSharpCylinderAtSplitFloorEdge")
++	{
++		// The nearest point on the next tile is on its rounded rim. At more than
++		// 45 degrees the two faces chosen for clipping are sides, not the base
++		// and top. Neither face should stop a body supported by the first tile.
++		for (bool locked : { false, true })
++			for (bool reverse : { false, true })
++			{
++				PhysicsTestContext c;
++				StaticCompoundShapeSettings floor;
++				floor.SetEmbedded();
++				for (int i = 0; i < 2; ++i)
++				{
++					const bool narrow = (i == 1) != reverse;
++					const float half_width = narrow? 1.0f / 12.0f : 2.0f;
++					floor.AddShape(Vec3(narrow? half_width : -half_width, -0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(half_width, 0.5f, 2), narrow? 1.0f / 30.0f : 0.05f));
++				}
++				c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++				BodyCreationSettings settings(new CylinderShape(0.5f, 0.4f, 0.0f), RVec3(-0.401f, 0.5f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = Vec3(0.9f, 0, 0);
++				settings.mLinearDamping = settings.mAngularDamping = settings.mFriction = settings.mRestitution = 0.0f;
++				if (locked)
++					settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				CHECK(c.SimulateSingleStep() == EPhysicsUpdateError::None);
++				CHECK_APPROX_EQUAL(body.GetLinearVelocity(), settings.mLinearVelocity, 1.0e-4f);
++				CHECK_APPROX_EQUAL(body.GetAngularVelocity(), Vec3::sZero(), 1.0e-4f);
++			}
++	}
++
+ 	TEST_CASE("TestLockedCylinderAcrossFlatSeams")
+ 	{
+ 		// A cylinder sliding diagonally across level tiles with rotation locked

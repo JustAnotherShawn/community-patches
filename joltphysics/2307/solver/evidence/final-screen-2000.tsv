@@ -1,0 +1,7 @@
+before	after	measure	count	old	current	cleared	new
+s64	final	flag	51744	16712	16689	23	0
+s64	final	timeout	51744	5167	5147	20	0
+s64	final	peak_over_20mm	51744	3910	3890	20	0
+s66	final	flag	51744	16689	16689	0	0
+s66	final	timeout	51744	5147	5147	0	0
+s66	final	peak_over_20mm	51744	3890	3890	0	0

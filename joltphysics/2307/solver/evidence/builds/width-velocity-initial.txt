@@ -1,0 +1,32 @@
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+src/checked-stock/UnitTests/Physics/PhysicsTests.cpp:3337:
+TEST SUITE: PhysicsTests
+TEST CASE:  TestJointHeightIndependentOfTileWidth
+
+src/checked-stock/Build/../UnitTests/UnitTestFramework.h:53: ERROR: CHECK( diff <= inTolerance ) is NOT correct!
+  values: CHECK( 3.09966 <= 0.001 )
+  logged: inLHS := 0.195018, 0, 2.99778e-09
+          inRHS := 2.35744, 2.22077, 0
+          diff := 3.09966
+          inTolerance := 0.001
+
+src/checked-stock/Build/../UnitTests/UnitTestFramework.h:53: ERROR: CHECK( diff <= inTolerance ) is NOT correct!
+  values: CHECK( 3.12263 <= 0.001 )
+  logged: inLHS := 0.180005, 3.72529e-09, -7.78058e-10
+          inRHS := 2.36024, 2.23548, 0
+          diff := 3.12263
+          inTolerance := 0.001
+
+src/checked-stock/Build/../UnitTests/UnitTestFramework.h:53: ERROR: CHECK( diff <= inTolerance ) is NOT correct!
+  values: CHECK( 3.09905 <= 0.001 )
+  logged: inLHS := 0.195004, 1.86265e-09, -7.75637e-10
+          inRHS := 2.35662, 2.22071, 0
+          diff := 3.09905
+          inTolerance := 0.001
+
+===============================================================================
+[doctest] test cases:     766 |     765 passed | 1 failed | 0 skipped
+[doctest] assertions: 1044575 | 1044572 passed | 3 failed |
+[doctest] Status: FAILURE!

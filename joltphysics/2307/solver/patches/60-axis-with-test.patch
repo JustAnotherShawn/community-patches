@@ -1,0 +1,109 @@
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1428,6 +1428,10 @@
+ 							}
+ 					}
+ 
++					// Test every hit before reduction can average opposing slopes.
++					if (support_height == FLT_MAX || down.Dot(world_space_normal) < 0.999999f)
++						mParallel = false;
++
+ 					// A speculative hit on a receding edge can tilt a slider's support.
+ 					// Only substitute the plane normal when the base is already flush
+ 					// and all hits in this pair agree on a single level floor.
+@@ -1544,6 +1548,7 @@
+ 				float				mDeltaTime;
+ 				bool				mValidateBodyPair = true;
+ 				bool				mFlush = true;
++				bool				mParallel = true;
+ 				bool				mSupported = false;
+ 				bool				mTrailing = false;
+ 				Manifolds			mManifolds;
+@@ -1553,10 +1558,48 @@
+ 			// Perform collision detection between the two shapes
+ 			mSimCollideBodyVsBody(*body1, *body2, transform1, transform2, settings, collector, shape_filter.GetFilter());
+ 
++			// When the body can only translate normal to a fixed floor, every level
++			// constrains the same scalar. Keep only the tightest point. A lower
++			// point can otherwise carry a cached impulse for the wrong gap.
++			MyManifold *support = nullptr;
++			if (collector.mParallel && collector.mManifolds.size() > 1 && body1->IsDynamic() && body2->IsStatic() && !body1->IsSensor() && !body2->IsSensor())
++			{
++				const MotionProperties *motion = body1->GetMotionProperties();
++				const EAllowedDOFs dofs = motion->GetAllowedDOFs();
++				const Vec3 down = mGravity.NormalizedOr(Vec3::sZero());
++				if ((dofs == EAllowedDOFs::TranslationX || dofs == EAllowedDOFs::TranslationY || dofs == EAllowedDOFs::TranslationZ)
++					&& motion->LockTranslation(down).LengthSq() >= 0.999999f)
++				{
++					float deepest = -FLT_MAX;
++					uint point = 0;
++					for (MyManifold &m : collector.mManifolds)
++						for (uint i = 0; i < m.mRelativeContactPointsOn1.size(); ++i)
++						{
++							const float depth = (m.mRelativeContactPointsOn1[i] - m.mRelativeContactPointsOn2[i]).Dot(down);
++							if (depth > deepest)
++							{
++								deepest = depth;
++								support = &m;
++								point = i;
++							}
++						}
++					if (support != nullptr)
++					{
++						support->mRelativeContactPointsOn1[0] = support->mRelativeContactPointsOn1[point];
++						support->mRelativeContactPointsOn2[0] = support->mRelativeContactPointsOn2[point];
++						support->mRelativeContactPointsOn1.resize(1);
++						support->mRelativeContactPointsOn2.resize(1);
++					}
++				}
++			}
++
+ 			// Add the contacts
+ 			bool link_and_activate_bodies = true;
+ 			for (MyManifold &manifold : collector.mManifolds)
+ 			{
++				if (support != nullptr && support != &manifold)
++					continue;
++
+ 				// Wait until all hits have been collected. A later ramp or a second
+ 				// level must still get the ordinary average, whatever the hit order.
+ 				if (collector.mFlush && collector.mSupported && collector.mTrailing && collector.mManifolds.size() == 1
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -2750,6 +2750,36 @@
+ 		for (int i = 0; i < 60; ++i)
+ 			c.SimulateSingleStep();
+ 		CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()), 0.2009f, 0.0001f);
++	}
++
++	TEST_CASE("TestRestingTileSupportCapacity")
++	{
++		// Eight separate plates. Each can move only along Y and touches two parallel
++		// tiles with a 0.5 mm height difference. One constraint per pair should suffice.
++		PhysicsTestContext c(1.0f / 60.0f, 1, 0, 16, 64, 8);
++		StaticCompoundShapeSettings floor;
++		floor.SetEmbedded();
++		Body *plates[8];
++		for (int i = 0; i < 8; ++i)
++		{
++			const float x = 3.0f * float(i);
++			for (float side : { -1.0f, 1.0f })
++				floor.AddShape(Vec3(x + 0.5f * side, (side > 0.0f? 0.0005f : 0.0f) - 0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.5f, 0.5f, 1.0f), 0.025f));
++			BodyCreationSettings settings(new BoxShape(Vec3(0.75f, 0.2f, 0.75f), 0.025f), RVec3(x, 0.2015f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++			settings.mAllowedDOFs = EAllowedDOFs::TranslationY;
++			settings.mAllowSleeping = false;
++			plates[i] = &c.CreateBody(settings, EActivation::Activate);
++		}
++		c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++		EPhysicsUpdateError errors = EPhysicsUpdateError::None;
++		for (int i = 0; i < 10; ++i)
++			errors |= c.SimulateSingleStep();
++		CHECK(errors == EPhysicsUpdateError::None);
++		for (Body *plate : plates)
++		{
++			CHECK_APPROX_EQUAL(float(plate->GetPosition().GetY()), 0.2005f, 0.0001f);
++			CHECK(plate->GetLinearVelocity().LengthSq() < 1.0e-8f);
++		}
+ 	}
+ 
+ 	TEST_CASE("TestUnevenCompoundSupportBudget")

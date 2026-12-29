@@ -1,0 +1,101 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -19,6 +19,7 @@
+ #include <Jolt/Physics/Collision/CollideConvexVsTriangles.h>
+ #include <Jolt/Physics/Collision/ManifoldBetweenTwoFaces.h>
+ #include <Jolt/Physics/Collision/Shape/ConvexShape.h>
++#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
+ #include <Jolt/Physics/Collision/SimShapeFilterWrapper.h>
+ #include <Jolt/Physics/Collision/InternalEdgeRemovingCollector.h>
+ #include <Jolt/Physics/Constraints/CalculateSolverSteps.h>
+@@ -1366,6 +1367,21 @@
+ 		ioPoints1.push_back(points1[i]);
+ 		ioPoints2.push_back(points2[i]);
+ 	}
++}
++
++static bool sIsCompoundFloor(const Body &inBody1, const Body &inBody2)
++{
++	const Shape *shape = inBody2.GetShape();
++	if (shape->GetType() == EShapeType::Compound)
++		return true;
++
++	// A scale wrapper preserves the compound's sub-shape IDs. Query faces through the wrapper
++	// so that both the support heights and the edge coverage use the scaled geometry.
++	if (shape->GetSubType() != EShapeSubType::Scaled || !inBody2.IsStatic() || inBody1.IsSensor() || inBody2.IsSensor())
++		return false;
++	const EShapeSubType type = inBody1.GetShape()->GetSubType();
++	return (type == EShapeSubType::Box || type == EShapeSubType::ConvexHull)
++		&& static_cast<const ScaledShape *>(shape)->GetInnerShape()->GetSubType() == EShapeSubType::StaticCompound;
+ }
+ 
+ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const BodyPair &inBodyPair, float inDeltaTime)
+@@ -1584,7 +1600,7 @@
+ 					// gravity relative to body 1. Other contacts keep the usual reduction.
+ 					float support_height = FLT_MAX;
+ 					Vec3 down = Vec3::sZero();
+-					if (!mBody2->IsDynamic() && mBody2->GetShape()->GetType() == EShapeType::Compound
++					if (!mBody2->IsDynamic() && sIsCompoundFloor(*mBody1, *mBody2)
+ 						&& mBody1->GetShape()->GetType() == EShapeType::Convex
+ 						&& inResult.mShape2Face.size() >= 3 && mSystem->mGravity.Dot(world_space_normal) > 0.0f)
+ 					{
+@@ -1931,7 +1947,7 @@
+ 			auto internal_manifold = [&](const MyManifold &inManifold)
+ 			{
+ 				if (!collector.mAllHits || collector.mManifolds.size() < 2 || inManifold.mPenetrationDepth >= -cDefaultCollisionTolerance
+-					|| !body2->IsStatic() || body2->GetShape()->GetType() != EShapeType::Compound
++					|| !body2->IsStatic() || !sIsCompoundFloor(*body1, *body2)
+ 					|| body1->IsSensor() || body2->IsSensor())
+ 					return false;
+ 				// Only use a polygonal base. The supporting polygon of a
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -12,6 +12,7 @@
+ #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+ #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+ #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
++#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
+ #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+ #include <Jolt/Physics/Collision/RayCast.h>
+ #include <Jolt/Physics/Collision/CastResult.h>
+@@ -3257,6 +3258,38 @@
+ 		}
+ 	}
+ 
++	TEST_CASE("TestLevelJointInScaledCompound")
++	{
++		// One nonuniform scale around the entire floor. The tile at the back is 1 mm lower.
++		for (float scale_x : { 2.0f, -2.0f })
++			for (float step : { 0.0f, 0.001f })
++			{
++				PhysicsTestContext c;
++				const Vec3 scale(scale_x, 1, 4);
++				StaticCompoundShapeSettings floor;
++				floor.SetEmbedded();
++				for (int i = -1; i <= 1; ++i)
++				{
++					const float height = i < 0? -0.001f : i > 0? step : 0.0f;
++					const Vec3 center(0.375f * float(i) - 0.1875f, height - 0.5f, 0);
++					floor.AddShape(center / scale, Quat::sIdentity(), new BoxShape(Vec3(0.1875f, 0.5f, 1) / scale.Abs(), 0.03f));
++				}
++				ScaledShapeSettings scaled(&floor, scale);
++				scaled.SetEmbedded();
++				c.CreateBody(&scaled, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++				BodyCreationSettings settings(new BoxShape(Vec3::sReplicate(0.25f), 0.0f), RVec3(-0.253f, 0.25f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = Vec3(5, 0, 0);
++				settings.mFriction = settings.mRestitution = settings.mLinearDamping = settings.mAngularDamping = 0.0f;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				c.SimulateSingleStep();
++				if (step == 0.0f)
++					CHECK_APPROX_EQUAL(body.GetLinearVelocity(), Vec3(5, 0, 0), 1.0e-3f);
++				else
++					CHECK(body.GetLinearVelocity().GetY() > 0.01f);
++			}
++	}
++
+ 	TEST_CASE("TestSlideOverSeamBetweenBoxes")
+ 	{
+ 		// A cylinder slides without friction from one box onto the next. Both boxes and the cylinder have the default convex radius,

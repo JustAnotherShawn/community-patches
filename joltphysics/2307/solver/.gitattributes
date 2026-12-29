@@ -1,0 +1,5 @@
+# Unified diffs prefix context lines with a space, including tab-indented code.
+*.patch whitespace=-blank-at-eol,-space-before-tab
+# Preserve empty final fields and verbatim test output.
+evidence/**/*.tsv whitespace=-blank-at-eol
+evidence/**/*.txt whitespace=-blank-at-eol,-blank-at-eof

@@ -1,0 +1,7 @@
+Double precision ARM 64-bit with instructions: NEON (Cross Platform Deterministic) (Debug Renderer) (Profile) (16-bit ObjectLayer) (Assertions) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases:     854 |     854 passed | 0 failed | 0 skipped
+[doctest] assertions: 1370706 | 1370706 passed | 0 failed |
+[doctest] Status: SUCCESS!

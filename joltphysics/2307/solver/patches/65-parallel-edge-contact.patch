@@ -1,0 +1,160 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1284,6 +1284,80 @@
+ 	ioContactPointOn1 = point + (max1 - point.Dot(normal)) * normal;
+ 	ioContactPointOn2 = ioContactPointOn1 + distance * normal;
+ 	return true;
++}
++
++// Two edges that run parallel touch along a line. The closest points are then one arbitrary pair somewhere on that line and a
++// constraint on that pair alone turns the body. Use a pair at both ends of the part that the edges share, each with its own gap.
++static void sAddEdgeWitnesses(const Body &inBody1, const Body &inBody2, float inManifoldTolerance, const CollideShapeResult &inResult, Vec3Arg inAxis, Vec3Arg inPoint1, Vec3Arg inPoint2, ContactPoints &ioPoints1, ContactPoints &ioPoints2)
++{
++	auto add_single = [&]() {
++		ioPoints1.push_back(inPoint1);
++		ioPoints2.push_back(inPoint2);
++	};
++
++	// The supporting face of a round shape is only an approximation, its edges are not edges of the shape
++	auto has_edges = [](const Shape *inShape, const SubShapeID &inSubShapeID) {
++		SubShapeID remainder;
++		const Shape *leaf = inShape->GetLeafShape(inSubShapeID, remainder);
++		return leaf != nullptr && (leaf->GetSubType() == EShapeSubType::Box || leaf->GetSubType() == EShapeSubType::ConvexHull);
++	};
++	if (!has_edges(inBody1.GetShape(), inResult.mSubShapeID1) || !has_edges(inBody2.GetShape(), inResult.mSubShapeID2))
++		return add_single();
++
++	// Get the edge that is furthest along the contact normal
++	const Vec3 axis = inAxis.Normalized();
++	auto get_edge = [](const Shape::SupportingFace &inFace, Vec3Arg inDirection, Vec3 &outStart, Vec3 &outEnd) {
++		float furthest = -FLT_MAX;
++		for (Shape::SupportingFace::size_type i = 0; i < inFace.size(); ++i)
++		{
++			const Vec3 a = inFace[i], b = inFace[(i + 1) % inFace.size()];
++			const float d = (a + b).Dot(inDirection);
++			if (d > furthest)
++			{
++				furthest = d;
++				outStart = a;
++				outEnd = b;
++			}
++		}
++	};
++	Vec3 a1, b1, a2, b2;
++	get_edge(inResult.mShape1Face, axis, a1, b1);
++	get_edge(inResult.mShape2Face, -axis, a2, b2);
++	const Vec3 d1 = (b1 - a1).NormalizedOr(Vec3::sZero());
++	Vec3 d2 = (b2 - a2).NormalizedOr(Vec3::sZero());
++	if (d1.Dot(d2) < 0.0f)
++	{
++		d2 = -d2;
++		std::swap(a2, b2);
++	}
++	const Vec3 direction = (d1 + d2).NormalizedOr(Vec3::sZero());
++	const float cos1 = d1.Dot(direction), cos2 = d2.Dot(direction);
++	if (min(cos1, cos2) < 0.99f)
++		return add_single();
++
++	// The part of the line that both edges cover, measured from the closest points
++	const float start = max((a1 - inPoint1).Dot(direction), (a2 - inPoint2).Dot(direction));
++	const float end = min((b1 - inPoint1).Dot(direction), (b2 - inPoint2).Dot(direction));
++	if (start > 0.0f || end < 0.0f || end - start <= inManifoldTolerance)
++		return add_single();
++
++	Vec3 points1[2], points2[2];
++	for (int i = 0; i < 2; ++i)
++	{
++		const float s = i == 0? start : end;
++		points1[i] = inPoint1 + (s / cos1) * d1;
++		points2[i] = inPoint2 + (s / cos2) * d2;
++
++		// Edges that cross drift apart sideways, they only touch in one point
++		const Vec3 gap = points2[i] - points1[i];
++		if ((gap - gap.Dot(axis) * axis).LengthSq() > Square(inManifoldTolerance))
++			return add_single();
++	}
++	for (int i = 0; i < 2; ++i)
++	{
++		ioPoints1.push_back(points1[i]);
++		ioPoints2.push_back(points2[i]);
++	}
+ }
+ 
+ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const BodyPair &inBodyPair, float inDeltaTime)
+@@ -1491,6 +1565,8 @@
+ 						mGapAxis = penetration_axis;
+ 						mGapDepth = penetration_depth;
+ 						mGap = sKeepSeparatedWitnesses(*mBody1, *mBody2, mDeltaTime, inResult, mGapAxis, mGapDepth, mGapPoint1, mGapPoint2);
++						if (mGap)
++							sAddEdgeWitnesses(*mBody1, *mBody2, settings.mManifoldTolerance, inResult, mGapAxis, mGapPoint1, mGapPoint2, mGapPoints1, mGapPoints2);
+ 					}
+ 					sPreferFaceNormalForSpeculativeContact(*mBody1, *mBody2, mSystem->mGravity, mDeltaTime, settings, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2);
+ 
+@@ -1663,6 +1739,7 @@
+ 				uint				mHitCount = 0;
+ 				bool				mGap = false;
+ 				Vec3				mGapPoint1, mGapPoint2, mGapAxis;
++				ContactPoints		mGapPoints1, mGapPoints2;
+ 				float				mGapDepth;
+ 				float				mFloor = FLT_MAX;
+ 				bool				mFlush = true;
+@@ -1799,10 +1876,8 @@
+ 				{
+ 					manifold.mWorldSpaceNormal = collector.mGapAxis.Normalized();
+ 					manifold.mPenetrationDepth = collector.mGapDepth;
+-					manifold.mRelativeContactPointsOn1.clear();
+-					manifold.mRelativeContactPointsOn2.clear();
+-					manifold.mRelativeContactPointsOn1.push_back(collector.mGapPoint1);
+-					manifold.mRelativeContactPointsOn2.push_back(collector.mGapPoint2);
++					manifold.mRelativeContactPointsOn1 = collector.mGapPoints1;
++					manifold.mRelativeContactPointsOn2 = collector.mGapPoints2;
+ 				}
+ 				else if (collector.mFlush && collector.mSupported && collector.mOblique)
+ 				{
+@@ -1882,10 +1957,7 @@
+ 					if (!keep_witness)
+ 						sPreferFaceNormalForSpeculativeContact(*mBody1, *mBody2, mSystem->mGravity, mDeltaTime, settings, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2); // Avoid ghost collisions
+ 					if (keep_witness)
+-					{
+-						manifold.mRelativeContactPointsOn1.push_back(contact_point1);
+-						manifold.mRelativeContactPointsOn2.push_back(contact_point2);
+-					}
++						sAddEdgeWitnesses(*mBody1, *mBody2, settings.mManifoldTolerance, inResult, penetration_axis, contact_point1, contact_point2, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2);
+ 					else
+ 						ManifoldBetweenTwoFaces(contact_point1, contact_point2, penetration_axis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
+ 
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -3166,6 +3166,30 @@
+ 			CHECK(peak < 0.001f);
+ 			CHECK_APPROX_EQUAL(local.GetY() - 1.0f, rise, 0.0001f);
+ 		}
++	}
++
++	TEST_CASE("TestImpactOnParallelEdgeDoesNotTurnBody")
++	{
++		// A bar moves straight against a rounded edge that is parallel to its own. The edges touch along a line, so the bar may tip over
++		// the edge but must not turn sideways. A constraint on one arbitrary pair of closest points would turn it.
++		for (float overlap : { 0.01f, 0.03f })
++			for (int phase = 0; phase < 6; ++phase)
++			{
++				PhysicsTestContext c;
++				c.CreateBox(RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, Vec3(0.5f, 0.5f, 1.0f), EActivation::DontActivate);
++				float lead = 0.03f + 0.05f * (0.5f + float(phase) / 6.0f);
++				BodyCreationSettings settings(new BoxShape(Vec3(0.3f, 0.2f, 0.6f), 0.05f), RVec3(-0.8f - lead, 0.7f - overlap, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = Vec3(3, 0, 0);
++				settings.mGravityFactor = settings.mFriction = settings.mRestitution = settings.mLinearDamping = settings.mAngularDamping = 0.0f;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				for (int i = 0; i < 8; ++i)
++				{
++					c.SimulateSingleStep();
++					CHECK(abs(body.GetAngularVelocity().GetX()) < 0.2f);
++					CHECK(abs(body.GetAngularVelocity().GetY()) < 0.2f);
++				}
++				CHECK(body.GetLinearVelocity().GetX() < 2.9f); // It did hit the edge
++			}
+ 	}
+ 
+ 	TEST_CASE("TestSlideOverSeamBetweenBoxes")

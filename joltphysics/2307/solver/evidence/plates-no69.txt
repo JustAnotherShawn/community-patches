@@ -1,0 +1,8 @@
+probe budget scenes update_errors misses worst_error worst_velocity
+axisgrid 8 960 0 0 6e-05 0.0
+axisgrid 32 960 0 0 6e-05 0.0
+many 8 1920 0 0 6e-05 0.0
+many 64 1920 0 0 6e-05 0.0
+cold 8 1920 0 0 6e-05 0.0
+cold 64 1920 0 0 6e-05 0.0
+restitution 32 864 0 0 0.000298 2.700000048

@@ -1,0 +1,110 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1876,15 +1876,15 @@
+ 				if (!top(inRim.mSubShapeID2, rim))
+ 					return false;
+ 
+-				// Tops at the same height differ by the rounding of their transforms, which grows with the distance to the center of the floor.
+-				// Along the floor a slit up to the collision tolerance is closed, a body that rests on both sides can't drop into it.
++				// Bound transform round-off in each coordinate. The length of a horizontal edge should not
++				// increase the height difference that counts as level, or close a gap across the edge.
+ 				const Vec3 floor_offset = Vec3(body2->GetCenterOfMassPosition() - offset);
+-				float size = max(1.0f, floor_offset.Abs().ReduceMax());
++				Vec3 size = Vec3::sMax(Vec3::sOne(), floor_offset.Abs());
+ 				for (Vec3 p : rim)
+-					size = max(size, max(p.Abs().ReduceMax(), (p - floor_offset).Abs().ReduceMax()));
++					size = Vec3::sMax(size, Vec3::sMax(p.Abs(), (p - floor_offset).Abs()));
+ 				const float height = rim[0].Dot(down);
+-				const float tolerance = min(4.0f * FLT_EPSILON * size, 0.25f * cDefaultCollisionTolerance);
+-				const float slit = max(8.0f * FLT_EPSILON * size, cDefaultCollisionTolerance);
++				const float tolerance = min(4.0f * FLT_EPSILON * size.ReduceMax(), 0.25f * cDefaultCollisionTolerance);
++				const float level_tolerance = min(tolerance, 4.0f * FLT_EPSILON * size.Dot(down.Abs()));
+ 				for (Vec3 p : rim)
+ 					if (abs(p.Dot(down) - height) > tolerance)
+ 						return false;
+@@ -1912,6 +1912,8 @@
+ 				const Vec3 along = (rim[(edge + 1) % 4] - origin).NormalizedOr(Vec3::sZero());
+ 				const Vec3 side = rim[(edge + 3) % 4] - origin;
+ 				const Vec3 inward = (side - side.Dot(along) * along).NormalizedOr(Vec3::sZero());
++				const float slit = max(8.0f * FLT_EPSILON * size.Dot(along.Abs()), cDefaultCollisionTolerance);
++				const float gap = max(8.0f * FLT_EPSILON * size.Dot(inward.Abs()), cDefaultCollisionTolerance);
+ 				const float end = (rim[(edge + 1) % 4] - origin).Length();
+ 				float base_min = FLT_MAX, base_max = -FLT_MAX;
+ 				for (Vec3 p : base)
+@@ -1932,7 +1934,7 @@
+ 				StaticArray<Interval, 32> intervals; // One per hit
+ 				for (const ReductionCollideShapeCollector::Hit &hit : collector.mHits)
+ 				{
+-					if (hit.mNormal.Dot(down) < 0.99999f || hit.mSubShapeID2 == inRim.mSubShapeID2 || hit.mSupportHeight == FLT_MAX || abs(hit.mSupportHeight - height) > tolerance)
++					if (hit.mNormal.Dot(down) < 0.99999f || hit.mSubShapeID2 == inRim.mSubShapeID2 || hit.mSupportHeight == FLT_MAX || abs(hit.mSupportHeight - height) > level_tolerance)
+ 						continue;
+ 					supported |= collector.mManifolds[hit.mManifold].mPenetrationDepth >= -0.25f * cDefaultCollisionTolerance;
+ 					Shape::SupportingFace support_face;
+@@ -1941,8 +1943,8 @@
+ 					for (uint i = 0; i < 4; ++i)
+ 					{
+ 						const Vec3 a = support_face[i] - origin, b = support_face[(i + 1) % 4] - origin;
+-						if (abs(a.Dot(inward)) > slit || abs(b.Dot(inward)) > slit
+-							|| (support_face[(i + 2) % 4] - origin).Dot(inward) >= -slit)
++						if (abs(a.Dot(inward)) > gap || abs(b.Dot(inward)) > gap
++							|| (support_face[(i + 2) % 4] - origin).Dot(inward) >= -gap)
+ 							continue;
+ 						const float t1 = a.Dot(along), t2 = b.Dot(along);
+ 						intervals.push_back({ min(t1, t2), max(t1, t2) });
+@@ -1959,7 +1961,7 @@
+ 							progress = true;
+ 						}
+ 				}
+-				return supported && covered >= needed - slit;
++				return supported && !intervals.empty() && covered >= needed - slit;
+ 			};
+ 
+ 			// All tiles that share a manifold must be internal
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -3334,6 +3334,43 @@
+ 			}
+ 	}
+ 
++	TEST_CASE("TestJointHeightIndependentOfTileWidth")
++	{
++		// A wider floor must not suppress the contact with a step or a gap. The extra width is
++		// perpendicular to both gravity and travel and does not reduce precision in those directions.
++		auto slide = [](float inHalfWidth, float inRise, float inGap)
++		{
++			LoggingContactListener listener;
++			PhysicsTestContext c;
++			c.GetSystem()->SetContactListener(&listener);
++			StaticCompoundShapeSettings floor;
++			floor.SetEmbedded();
++			for (int i = -1; i <= 1; ++i)
++			{
++				float x = 0.375f * float(i) - 0.1875f + (i == 1? inGap : 0.0f);
++				float y = -0.5f + (i < 0? -0.001f : i > 0? inRise : 0.0f);
++				floor.AddShape(Vec3(x, y, 0), Quat::sIdentity(), new BoxShape(Vec3(0.1875f, 0.5f, inHalfWidth), 0.03f));
++			}
++			RefConst<StaticCompoundShape> compound = StaticCast<StaticCompoundShape>(floor.Create().Get());
++			SubShapeID front = compound->GetSubShapeIDFromIndex(2, SubShapeIDCreator()).GetID();
++			Body &tiles = c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++			BodyCreationSettings settings(new BoxShape(Vec3::sReplicate(0.25f), 0.0f), RVec3(-0.253f, 0.25f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++			settings.mLinearVelocity = Vec3(5, 0, 0);
++			settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
++			settings.mFriction = settings.mRestitution = settings.mLinearDamping = settings.mAngularDamping = 0.0f;
++			Body &body = c.CreateBody(settings, EActivation::Activate);
++			c.SimulateSingleStep();
++			const bool open = inRise != 0.0f || inGap != 0.0f;
++			CHECK(listener.Contains(LoggingContactListener::EType::Add, tiles.GetID(), front, body.GetID(), SubShapeID()) == open);
++			if (!open)
++				CHECK_APPROX_EQUAL(body.GetLinearVelocity(), Vec3(5, 0, 0), 0.001f);
++		};
++		for (float rise : { 0.0f, 0.00001f })
++			for (float gap : { 0.0f, 0.00025f })
++				for (float width : { 1.0f, 512.0f })
++					slide(width, rise, gap);
++	}
++
+ 	TEST_CASE("TestSlideOverSeamBetweenBoxes")
+ 	{
+ 		// A cylinder slides without friction from one box onto the next. Both boxes and the cylinder have the default convex radius,

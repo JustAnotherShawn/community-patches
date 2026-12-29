@@ -1,0 +1,25 @@
+flags	program	env	build	exit	errors
+-m	blink	clean	final	0	
+-jm	blink	clean	final	0	
+-m	cross/blink/o/blink/blink	clean	final	0	
+-jm	cross/blink/o/blink/blink	clean	final	0	
+-m	blink	original	final	0	
+-jm	blink	original	final	0	
+-m	cross/blink/o/blink/blink	original	final	0	
+-jm	cross/blink/o/blink/blink	original	final	0	
+-m	blink	full	final	1	TEST CASE:  TestSlideOverUnevenTilesWithFreeRotation TEST CASE:  TestSlideOverFlatSeamsWithFreeRotation TEST CASE:  TestSlideOntoSmallRaisedTileOnMovingPlatform logged: inLHS := -nan logged: inLHS := -nan logged: inLHS := -nan logged: inLHS := -nan
+-jm	blink	full	final	0	
+-m	cross/blink/o/blink/blink	full	final	1	TEST CASE:  TestSlideOverUnevenTilesWithFreeRotation TEST CASE:  TestSlideOverFlatSeamsWithFreeRotation TEST CASE:  TestSlideOntoSmallRaisedTileOnMovingPlatform logged: inLHS := -nan logged: inLHS := -nan logged: inLHS := -nan logged: inLHS := -nan
+-jm	cross/blink/o/blink/blink	full	final	0	
+-m	blink	clean	s66	0	
+-jm	blink	clean	s66	0	
+-m	cross/blink/o/blink/blink	clean	s66	0	
+-jm	cross/blink/o/blink/blink	clean	s66	0	
+-m	blink	original	s66	1	TEST CASE:  TestHighestInteriorTileSupportsPlate logged: inLHS := 0.68
+-jm	blink	original	s66	0	
+-m	cross/blink/o/blink/blink	original	s66	1	TEST CASE:  TestHighestInteriorTileSupportsPlate logged: inLHS := 0.68
+-jm	cross/blink/o/blink/blink	original	s66	0	
+-m	blink	full	s66	0	
+-jm	blink	full	s66	0	
+-m	cross/blink/o/blink/blink	full	s66	0	
+-jm	cross/blink/o/blink/blink	full	s66	0	

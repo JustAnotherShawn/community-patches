@@ -1,0 +1,140 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1364,6 +1364,7 @@
+ 				float				mMinSupport = mSupportHeight;
+ 				float				mMaxSupport = mSupportHeight;
+ 				bool				mHasSupport = false;
++				bool				mMerged = false;
+ 
+ 				void				Prune(Vec3Arg inNormal)
+ 				{
+@@ -1611,6 +1612,8 @@
+ 								manifold->mMaxSupport = hi;
+ 							}
+ 
++							manifold->mMerged = true;
++
+ 							// Update average normal
+ 							manifold->mWorldSpaceNormal += world_space_normal;
+ 							manifold->mPenetrationDepth = max(manifold->mPenetrationDepth, penetration_depth);
+@@ -1708,6 +1711,80 @@
+ 				}
+ 			}
+ 
++			// A body can straddle a step behind it and a level joint ahead.
++			// Look for a supported neighbour along this exact edge. A gap,
++			// an offset or a different level needs its own contact.
++			auto internal_edge = [&](const MyManifold &inRim)
++			{
++				if (inRim.mMerged || inRim.mPenetrationDepth >= -cDefaultCollisionTolerance || collector.mManifolds.size() < 2
++					|| !body2->IsStatic() || body2->GetShape()->GetType() != EShapeType::Compound
++					|| body1->IsSensor() || body2->IsSensor())
++					return false;
++				// Only use a polygonal base. The supporting polygon of a
++				// cylinder approximates its circular rim and can miss the joint.
++				const EShapeSubType type = body1->GetShape()->GetSubType();
++				if (type != EShapeSubType::Box && type != EShapeSubType::ConvexHull)
++					return false;
++				const Vec3 down = mGravity.NormalizedOr(Vec3::sZero());
++				const Vec3 n = inRim.mFirstWorldSpaceNormal;
++				const float cosine = down.Dot(n);
++				if (cosine <= 0.0f || cosine >= 0.9f)
++					return false;
++				const Vec3 across = (n - cosine * down).Normalized();
++				if (body1->GetLinearVelocity().Dot(across) <= abs(body1->GetLinearVelocity().Dot(down)))
++					return false;
++				const RVec3 offset = body1->GetCenterOfMassPosition();
++				auto top = [&](const SubShapeID &inID, Shape::SupportingFace &outTop)
++				{
++					SubShapeID remainder;
++					const Shape *leaf = body2->GetShape()->GetLeafShape(inID, remainder);
++					if (leaf == nullptr || leaf->GetSubType() != EShapeSubType::Box || !remainder.IsEmpty())
++						return false;
++					body2->GetTransformedShape().GetSupportingFace(inID, down, offset, outTop);
++					return outTop.size() == 4;
++				};
++				Shape::SupportingFace rim, base;
++				if (!top(inRim.mSubShapeID2, rim))
++					return false;
++				const float height = rim[0].Dot(down);
++				const float tolerance = 4.0f * FLT_EPSILON * max(1.0f, abs(height));
++				for (Vec3 p : rim)
++					if (abs(p.Dot(down) - height) > tolerance)
++						return false;
++				body1->GetTransformedShape().GetSupportingFace(inRim.mSubShapeID1, -down, offset, base);
++				if (base.size() < 3)
++					return false;
++				// With tilt or angular motion, require that the actual gap
++				// can close, not just the smaller gap between clipped points.
++				float deviation = 0.0f;
++				for (Vec3 p : base)
++					deviation = max(deviation, abs(p.Dot(down) - height));
++				if (deviation > mPhysicsSettings.mPenetrationSlop
++					|| ((deviation > tolerance || body1->GetAngularVelocity() != Vec3::sZero())
++						&& inDeltaTime * body1->GetLinearVelocity().Dot(n) < -inRim.mPenetrationDepth))
++					return false;
++				for (const MyManifold &m : collector.mManifolds)
++				{
++					if (m.mPenetrationDepth < -tolerance || m.mFirstWorldSpaceNormal.Dot(down) < 0.99999f
++						|| m.mSubShapeID2 == inRim.mSubShapeID2 || abs(m.mSupportHeight - height) > tolerance)
++						continue;
++					Shape::SupportingFace support_face;
++					if (!top(m.mSubShapeID2, support_face))
++						continue;
++					for (uint i = 0; i < 4; ++i)
++					{
++						const Vec3 a = rim[i], b = rim[(i + 1) % 4];
++						if ((rim[(i + 3) % 4] - a).NormalizedOr(Vec3::sZero()).Dot(across) < 0.99999f)
++							continue;
++						for (uint j = 0; j < 4; ++j)
++							if ((a - support_face[j]).LengthSq() <= Square(tolerance)
++								&& (b - support_face[(j + 3) % 4]).LengthSq() <= Square(tolerance))
++								return true;
++					}
++				}
++				return false;
++			};
++
+ 			// Add the contacts
+ 			bool link_and_activate_bodies = true;
+ 			for (MyManifold &manifold : collector.mManifolds)
+@@ -1733,6 +1810,8 @@
+ 						continue;
+ 					manifold.mWorldSpaceNormal = mGravity.Normalized();
+ 				}
++				else if (internal_edge(manifold))
++					continue;
+ 				else
+ 					manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
+ 
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -2939,6 +2939,26 @@
+ 			}
+ 	}
+ 
++	TEST_CASE("TestSharpBoxCrossesSeamAboveLowerTile")
++	{
++		// The two tiles ahead are level. A tile 1 mm lower behind the box
++		// must not turn the speculative hit on the next rounded edge into a ramp.
++		PhysicsTestContext c;
++		StaticCompoundShapeSettings floor;
++		floor.SetEmbedded();
++		for (int i = -1; i <= 1; ++i)
++			floor.AddShape(Vec3(0.375f * float(i) - 0.1875f, i < 0? -0.501f : -0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.1875f, 0.5f, 1), 0.03f));
++		c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++		BodyCreationSettings box(new BoxShape(Vec3::sReplicate(0.25f), 0.0f), RVec3(-0.251f, 0.25f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++		box.mLinearVelocity = Vec3(5, 0, 0);
++		box.mFriction = box.mRestitution = box.mLinearDamping = box.mAngularDamping = 0.0f;
++		Body &body = c.CreateBody(box, EActivation::Activate);
++		CHECK(c.SimulateSingleStep() == EPhysicsUpdateError::None);
++		CHECK(abs(body.GetLinearVelocity().GetY()) < 0.01f);
++		CHECK(body.GetLinearVelocity().GetX() > 4.99f);
++	}
++
+ 	TEST_CASE("TestSharpCylinderAtSplitFloorEdge")
+ 	{
+ 		// The nearest point on the next tile is on its rounded rim. At more than

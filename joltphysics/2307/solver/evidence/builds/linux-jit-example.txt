@@ -1,0 +1,19 @@
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+src/checked-full/UnitTests/Physics/PhysicsTests.cpp:3305:
+TEST SUITE: PhysicsTests
+TEST CASE:  TestLevelJointInScaledCompound
+
+src/s66/Build/../UnitTests/UnitTestFramework.h:53: ERROR: CHECK( diff <= inTolerance ) is NOT correct!
+  values: CHECK( 0.00609991 <= 0.001 )
+  logged: inLHS := 5, -0.00609991, 0
+          inRHS := 5, 0, 0
+          diff := 0.00609991
+          inTolerance := 0.001
+
+===============================================================================
+[doctest] test cases:  23 |  22 passed | 1 failed | 826 skipped
+[doctest] assertions: 477 | 476 passed | 1 failed |
+[doctest] Status: FAILURE!
+

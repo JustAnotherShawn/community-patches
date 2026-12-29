@@ -1,0 +1,101 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1159,25 +1159,43 @@
+ 	const float t = Clamp(-line.Dot(sweep) / sweep.LengthSq(), 0.0f, 1.0f);
+ 	const Vec3 alt = (line + t * sweep).NormalizedOr(axis);
+ 	const Vec3 delta = Vec3(target.mShapePositionCOM - inBody1.GetCenterOfMassPosition());
+-	const Vec3 local1 = inBody1.GetRotation().Conjugated() * alt;
+-	const Vec3 local2 = target.mShapeRotation.Conjugated() * -alt;
+-	const float interval1 = core1->GetSupport(local1).Dot(local1) + r1;
+-	const float interval2 = core2->GetSupport(local2).Dot(local2) + r2;
+-
+-	// A fixed projection is linear during translation. Separated at both
+-	// endpoints means separated throughout. Keep both points on the surface.
+-	const float separation = delta.Dot(alt) - interval1 - interval2;
+-	const Vec3 p1 = ioPoint1 + r1 * (alt - axis), p2 = ioPoint2 - r2 * (alt - axis);
+-	// When the support feature changes or the trajectory can reach the
+-	// edge, keep the original tangent and enforce its actual clearance.
+-	if (abs(p1.Dot(alt) - interval1) > 0.25f * cDefaultCollisionTolerance
+-		|| abs((delta - p2).Dot(alt) - interval2) > 0.25f * cDefaultCollisionTolerance
+-		|| separation + min(0.0f, sweep.Dot(alt)) <= cDefaultCollisionTolerance)
++	// Validate the projected witnesses and both support intervals before changing the contact.
++	auto try_axis = [&](Vec3Arg inDirection)
++	{
++		const Vec3 local1 = inBody1.GetRotation().Conjugated() * inDirection;
++		const Vec3 local2 = target.mShapeRotation.Conjugated() * -inDirection;
++		const float interval1 = core1->GetSupport(local1).Dot(local1) + r1;
++		const float interval2 = core2->GetSupport(local2).Dot(local2) + r2;
++
++		// A fixed projection is linear during translation. Separated at both
++		// endpoints means separated throughout. Keep both points on the surface.
++		const float separation = delta.Dot(inDirection) - interval1 - interval2;
++		const Vec3 p1 = ioPoint1 + r1 * (inDirection - axis), p2 = ioPoint2 - r2 * (inDirection - axis);
++		// When the support feature changes or the trajectory can reach the
++		// edge, keep the original tangent and enforce its actual clearance.
++		if (abs(p1.Dot(inDirection) - interval1) > 0.25f * cDefaultCollisionTolerance
++			|| abs((delta - p2).Dot(inDirection) - interval2) > 0.25f * cDefaultCollisionTolerance
++			|| separation + min(0.0f, sweep.Dot(inDirection)) <= cDefaultCollisionTolerance)
++			return false;
++		ioAxis = inDirection;
++		ioDepth = -separation;
++		ioPoint1 = p1;
++		ioPoint2 = p2;
+ 		return true;
+-	ioAxis = alt;
+-	ioDepth = -separation;
+-	ioPoint1 = p1;
+-	ioPoint2 = p2;
++	};
++
++	// A small error along a long box edge can shift the support point to its far end.
++	// Retry in the plane perpendicular to that edge. Keep the same separation requirements.
++	if (!try_axis(alt) && inBody1.GetShape()->GetSubType() == EShapeSubType::Box && target.mShape->GetSubType() == EShapeSubType::Box)
++	{
++		Vec3 local = target.mShapeRotation.Conjugated() * alt;
++		const uint index = uint(local.Abs().GetLowestComponentIndex());
++		if (local[index] != 0.0f && abs(local[index]) < 1.0e-3f)
++		{
++			local.SetComponent(index, 0.0f);
++			try_axis((target.mShapeRotation * local).Normalized());
++		}
++	}
+ 	return true;
+ }
+ 
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -3371,6 +3371,32 @@
+ 					slide(width, rise, gap);
+ 	}
+ 
++	TEST_CASE("TestObliqueBoxMotionPastThinRoundedEdge")
++	{
++		// The two cores start 2.5 mm apart and the radii add up to 2 mm. With 0.525 mm of approach
++		// and 0.95 mm of sideways travel the minimum clearance is 0.192 mm at the end of the step.
++		// A tiny component along the long fixed edge can move its support point to the far end.
++		const Vec3 normal = Vec3(1, -1, 0).Normalized();
++		const Vec3 tangent = Vec3(1, 1, 0).Normalized();
++		const Vec3 center = Vec3(-0.499f, 0.499f, 0) - 0.0025f * normal - Vec3(0.299f, -0.199f, 0);
++		for (float approach : { 0.000525f, 0.001f })
++			for (float side : { -0.00095f, 0.00095f })
++			{
++				PhysicsTestContext c;
++				c.ZeroGravity();
++				c.CreateBody(new BoxShapeSettings(Vec3(0.5f, 0.5f, 1.0f), 0.001f), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++				BodyCreationSettings settings(new BoxShape(Vec3(0.3f, 0.2f, 0.08f), 0.001f), RVec3(center), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = 60.0f * (approach * normal + side * tangent);
++				settings.mFriction = settings.mRestitution = settings.mLinearDamping = settings.mAngularDamping = 0.0f;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				c.SimulateSingleStep();
++				if (approach < 0.001f)
++					CHECK_APPROX_EQUAL(body.GetLinearVelocity(), settings.mLinearVelocity, 1.0e-4f);
++				else
++					CHECK(body.GetLinearVelocity().Dot(normal) < settings.mLinearVelocity.Dot(normal) - 0.001f);
++			}
++	}
++
+ 	TEST_CASE("TestSlideOverSeamBetweenBoxes")
+ 	{
+ 		// A cylinder slides without friction from one box onto the next. Both boxes and the cylinder have the default convex radius,

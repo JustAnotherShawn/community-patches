@@ -1,0 +1,4 @@
+build	mode	clear	false_impulses	crossings	missed	penetration_over_0.1mm	sharp	sharp_wrong	max_sharp_delta	multi	early	overlap_over_0.1mm	max_overlap_mm
+no69	default	12856	0	6648	24	24	2400	0	5.7e-05	6048	0	48	4.3399
+no69	spec25	12856	0	6648	0	0	2400	0	5.7e-05	6048	0	0	0.0686
+no69	tight	12856	0	6648	0	0	2400	0	5.7e-05	6048	0	0	0.0686

@@ -1,0 +1,90 @@
+ReplaySlideOverUnevenTilesWithFreeRotation PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 2 | 2 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplayClimbStepsWithTilesInAnyOrder PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 8 | 8 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplaySlideOverSeamOnYawingPlatform PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 6 | 6 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplayShallowNormalClimbsStairWithoutLaunch PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 3 | 3 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplayRestingTileSupportCapacity PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 9 | 9 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplayLockedCylinderAcrossFlatSeams PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 2 | 2 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplaySharpCylinderAtSplitFloorEdge PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases:  1 |  1 passed | 0 failed | 855 skipped
+[doctest] assertions: 12 | 12 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplayUnsupportedRoundedLedge PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases:  1 |  1 passed | 0 failed | 855 skipped
+[doctest] assertions: 24 | 24 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplayLinearCastParallelToRoundedFloor PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 7 | 7 passed | 0 failed |
+[doctest] Status: SUCCESS!
+
+ReplaySharpBoxCrossesSeamAboveLowerTile PASS
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 855 skipped
+[doctest] assertions: 3 | 3 passed | 0 failed |
+[doctest] Status: SUCCESS!
+

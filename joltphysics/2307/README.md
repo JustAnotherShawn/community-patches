@@ -12,7 +12,13 @@ We started with [#2307](https://github.com/jrouwe/JoltPhysics/issues/2307) and [
 | [02 · Contacts, distance and casts](patches/02-contact-and-cast-fixes.patch) | Apply after 01. Includes the capsule regression, new checks for older stock issues and tests where two objects compete for the same cast. |
 | [03 · Optional rays](patches/03-optional-rays.patch) | Apply after 02 to include ray/sphere and ray/cylinder tangency, root precision and related swept sphere checks. |
 
-The standalone capsule test is already in 02. Apply it separately only to reproduce the failure on the original proposal. No contact solver changes or replacement determinism hashes are included.
+**For the capsule fix**, start at `bd5911a` and apply 01 then 02, or use `core` mode below. The [test alone](history/capsule-test-only.patch) applies directly to the reviewed PR revision `9e9d834`. Patch 02 includes that test and needs the newer base. It does not apply cleanly to `9e9d834`. Patches 01–03 leave the contact solver and determinism hashes unchanged.
+
+## Optional contact solver
+
+The [separate solver series](solver/) addresses sliding bodies that stop, spin or jump at an edge or tile joint. On [12,856 paths clear of a rounded edge](solver/RESULTS.md), velocity changes above 0.0001 m/s fell from 9,200 to zero. Stock and both solver builds still missed the same 24 fast crossings. See the [sweeps](solver/#large-sweeps), [remaining issues](solver/#what-still-fails) and [replay instructions](solver/REPLAY.md).
+
+**[Patch 69](solver/#what-patch-69-costs) is off by default.** It kept the lower support in all 192 trials where a listener disabled the upper one, up from 0. With a passive listener, eight active plates over 25 tiles each took a median 2.38 µs per update without 69 and 49.69 µs with it on an Apple M5. These times cover all eight plates together.
 
 ## What changed
 
@@ -33,7 +39,7 @@ The standalone capsule test is already in 02. Apply it separately only to reprod
 
 **Closest-point accuracy still has a limit.** On that grid, the number of points outside tolerance fell from 262,157 on stock to 1,690 after the repair. The worst point error on a positive distance fell from 2.82843 m to 0.6251 mm. [Matching all 3,949,440 poses](coverage/results/paired.tsv) showed that 1,390 of those errors were identical on stock. For the other 300, stock had reported zero distance across a real gap, so there was no positive-distance point to compare. **No previously passing point became a failure on this grid.** See the [thresholds and paired replay](coverage/README.md).
 
-[Other scale tests](coverage/limits/README.md) still find conservative zero answers on kilometre-scale shapes. [Wide faces and high-valence vertices](sharp/README.md) can take extra time and memory. A query fix can also change downstream motion. Sliding across compound tiles needs its own validation. No general performance or platform-wide correctness claim is implied.
+[Other scale tests](coverage/limits/README.md) still find conservative zero answers on kilometre-scale shapes. [Wide faces and high-valence vertices](sharp/README.md) can take extra time and memory. A query fix can also change downstream motion. The [solver tests](solver/) cover sliding across compound tiles separately. No general performance or platform-wide correctness claim is implied.
 
 ## Reproduce the build
 
@@ -57,4 +63,6 @@ The preparation modes are stock, proposal (01), core (01 and 02) and full (all t
 
 On Apple M5 with Apple Clang 21, the clean builds passed [820 core tests](results/core-release.txt), [828 including rays](results/full-release.txt) and [836 with deterministic double precision and assertions](results/full-double.txt). The [interaction matrix](results/matrix.txt) flagged zero of 13,475,016 calls against its own reference checks. These counts cover different test sets. The grid and extreme-scale probes above are separate. Other platforms remain unverified.
 
-[Jolt's MIT licence](LICENSE) applies to the included Jolt material. Assisted by OpenAI Codex.
+[Jolt's MIT licence](LICENSE) applies to the included Jolt material.
+
+Assisted by Codex

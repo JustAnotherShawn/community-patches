@@ -1,0 +1,7 @@
+Single precision ARM 64-bit with instructions: NEON FMADD (Debug Renderer) (Profile) (16-bit ObjectLayer) (ObjectStream) (CPU Compute) 
+[doctest] doctest version is "2.5.2"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases:     839 |     839 passed | 0 failed | 0 skipped
+[doctest] assertions: 1360478 | 1360478 passed | 0 failed |
+[doctest] Status: SUCCESS!

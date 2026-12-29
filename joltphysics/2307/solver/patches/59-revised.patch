@@ -1,0 +1,168 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1413,16 +1413,45 @@
+ 					// Record the elevation of a level supporting surface, measured along
+ 					// gravity relative to body 1. Other contacts keep the usual reduction.
+ 					float support_height = FLT_MAX;
++					Vec3 down = Vec3::sZero();
+ 					if (!mBody2->IsDynamic() && mBody2->GetShape()->GetType() == EShapeType::Compound
+ 						&& mBody1->GetShape()->GetType() == EShapeType::Convex
+ 						&& inResult.mShape2Face.size() >= 3 && mSystem->mGravity.Dot(world_space_normal) > 0.0f)
+ 					{
+-						const Vec3 down = mSystem->mGravity.NormalizedOr(Vec3::sZero());
++						down = mSystem->mGravity.NormalizedOr(Vec3::sZero());
+ 						support_height = down.Dot(inResult.mShape2Face[0]);
+ 						for (Vec3 v : inResult.mShape2Face)
+ 							if (abs(down.Dot(v) - support_height) > cDefaultCollisionTolerance)
+ 							{
+ 								support_height = FLT_MAX;
++								break;
++							}
++					}
++
++					// A speculative hit on a receding edge can tilt a slider's support.
++					// Only substitute the plane normal when the base is already flush
++					// and all hits in this pair agree on a single level floor.
++					if (support_height == FLT_MAX || inResult.mShape1Face.size() < 3)
++						mFlush = false;
++					if (mFlush)
++					{
++						constexpr float cPlaneTolerance = 0.25f * cDefaultCollisionTolerance;
++						const float alignment = down.Dot(world_space_normal);
++						if (alignment >= 0.999999f)
++							mSupported |= penetration_depth >= -cPlaneTolerance;
++						else
++						{
++							const Vec3 point = inResult.mContactPointOn1;
++							const Vec3 offset = Vec3(mBody1->GetCenterOfMassPosition() - mBody2->GetCenterOfMassPosition());
++							const Vec3 relative = mBody2->GetPointVelocityCOM(point + offset) - mBody1->GetPointVelocityCOM(point);
++							if (penetration_depth >= 0.0f || alignment < 0.9999f || relative.Dot(world_space_normal - alignment * down) <= 0.0f)
++								mFlush = false;
++							mTrailing = true;
++						}
++						for (Vec3 v : inResult.mShape1Face)
++							if (abs(down.Dot(v) - support_height) > cPlaneTolerance)
++							{
++								mFlush = false;
+ 								break;
+ 							}
+ 					}
+@@ -1514,6 +1543,9 @@
+ 				const Body *		mBody2;
+ 				float				mDeltaTime;
+ 				bool				mValidateBodyPair = true;
++				bool				mFlush = true;
++				bool				mSupported = false;
++				bool				mTrailing = false;
+ 				Manifolds			mManifolds;
+ 			};
+ 			ReductionCollideShapeCollector collector(this, body1, body2, inDeltaTime);
+@@ -1525,8 +1557,13 @@
+ 			bool link_and_activate_bodies = true;
+ 			for (MyManifold &manifold : collector.mManifolds)
+ 			{
+-				// Normalize the normal (is a sum of all normals from merged manifolds)
+-				manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
++				// Wait until all hits have been collected. A later ramp or a second
++				// level must still get the ordinary average, whatever the hit order.
++				if (collector.mFlush && collector.mSupported && collector.mTrailing && collector.mManifolds.size() == 1
++					&& manifold.mMaxSupport - manifold.mMinSupport <= 0.25f * cDefaultCollisionTolerance)
++					manifold.mWorldSpaceNormal = mGravity.Normalized();
++				else
++					manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
+ 
+ 				// If we still have too many points, prune them now
+ 				if (manifold.mRelativeContactPointsOn1.size() > 4)
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -2879,6 +2879,88 @@
+ 			}
+ 	}
+ 
++	TEST_CASE("TestLockedCylinderAcrossFlatSeams")
++	{
++		// A cylinder sliding diagonally across level tiles with rotation locked
++		// should stay supported even as its trailing edge leaves a tile.
++		PhysicsTestContext c;
++		StaticCompoundShapeSettings floor;
++		floor.SetEmbedded();
++		for (int i = 3; i >= 0; --i)
++		{
++			float x0 = i == 0? -6.0f : 0.5f * float(i - 1);
++			float x1 = i == 3? 7.0f : 0.5f * float(i);
++			floor.AddShape(Vec3(0.5f * (x0 + x1), -0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.5f * (x1 - x0), 0.5f, 8.0f), 0.05f));
++		}
++		c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++		constexpr float cHeight = 0.561765611f;
++		BodyCreationSettings settings(new CylinderShape(cHeight, 0.320273191f, 0.05f), RVec3(-1.49883258f, cHeight, -0.865351439f), Quat(0, 0.939777970f, 0, -0.341785520f), EMotionType::Dynamic, Layers::MOVING);
++		settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
++		settings.mLinearVelocity = Vec3(2.51758671f, 0, 1.45352936f);
++		settings.mLinearDamping = settings.mAngularDamping = settings.mFriction = settings.mRestitution = 0.0f;
++		settings.mAllowSleeping = false;
++		Body &body = c.CreateBody(settings, EActivation::Activate);
++		float max_deviation = 0;
++		for (int i = 0; i < 95; ++i)
++		{
++			c.SimulateSingleStep();
++			max_deviation = max(max_deviation, abs(float(body.GetPosition().GetY()) - cHeight));
++		}
++		CHECK(body.GetPosition().GetX() > 2.4f);
++		CHECK(max_deviation < 0.0001f);
++	}
++
++	TEST_CASE("TestSlideOverFlatSeamsWithFreeRotation")
++	{
++		// A cylinder that is free to rotate slides over level tiles, once diagonally over a static floor and once over a platform
++		// that turns about the vertical axis. When its back edge leaves a tile, that tile still has a speculative contact whose
++		// normal leans. Averaged into the support it tilts the support plane and the cylinder slides down along it, into a
++		// floor that is perfectly level.
++		for (bool platform : { false, true })
++		{
++			PhysicsTestContext c;
++			StaticCompoundShapeSettings floor;
++			floor.SetEmbedded();
++			BodyCreationSettings settings;
++			float height;
++			int steps;
++			if (platform)
++			{
++				floor.AddShape(Vec3(-2, 0, 0), Quat::sIdentity(), new BoxShape(Vec3(2, 0.5f, 4), 0.05f));
++				floor.AddShape(Vec3(2, 0, 0), Quat::sIdentity(), new BoxShape(Vec3(2, 0.5f, 4), 0.05f));
++				Body &body = c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, EMotionQuality::Discrete, Layers::MOVING, EActivation::Activate);
++				body.SetAngularVelocity(Vec3(0, -0.35f, 0));
++				height = 1.0f;
++				settings = BodyCreationSettings(new CylinderShape(0.5f, 0.5f, 0.05f), RVec3(-0.8125f, height, 0.125f), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = Vec3(3, 0, 0);
++				steps = 36;
++			}
++			else
++			{
++				for (int i = 3; i >= 0; --i)
++				{
++					float x0 = i == 0? -6.0f : 0.5f * float(i - 1), x1 = i == 3? 7.0f : 0.5f * float(i);
++					floor.AddShape(Vec3(0.5f * (x0 + x1), -0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.5f * (x1 - x0), 0.5f, 8.0f), 0.05f));
++				}
++				c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++				height = 0.561765611f;
++				settings = BodyCreationSettings(new CylinderShape(height, 0.320273191f, 0.05f), RVec3(-1.49883258f, height, -0.865351439f), Quat(0, 0.939777970f, 0, -0.341785520f), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = Vec3(2.51758671f, 0, 1.45352936f);
++				steps = 95;
++			}
++			settings.mLinearDamping = settings.mAngularDamping = settings.mFriction = settings.mRestitution = 0.0f;
++			settings.mAllowSleeping = false;
++			Body &body = c.CreateBody(settings, EActivation::Activate);
++			float max_deviation = 0.0f;
++			for (int i = 0; i < steps; ++i)
++			{
++				c.SimulateSingleStep();
++				max_deviation = max(max_deviation, abs(float(body.GetPosition().GetY()) - height));
++			}
++			CHECK(max_deviation < 0.00005f);
++		}
++	}
++
+ 	TEST_CASE("TestSlideOntoSmallRaisedTileOnMovingPlatform")
+ 	{
+ 		// The same climb on a kinematic floor that moves sideways under the body, e.g. a moving platform or a conveyor.

@@ -1,0 +1,74 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -2190,6 +2190,30 @@
+ 						{
+ 							const Body &body2 = mBodyManager.GetBody(inResult.mBodyID2);
+ 
++							// A near-tangent rounded cast can stop at collision tolerance
++							// with a tilted normal. If even the swept bounds cannot enter
++							// the fixed surface along its normal, this is not a blocking hit.
++							const CollideShapeResult::Face &face = inResult.mShape2Face;
++							if (body2.IsStatic() && face.size() >= 3)
++							{
++								Vec3 axis = (face[1] - face[0]).Cross(face[2] - face[0]).NormalizedOr(Vec3::sZero());
++								if (axis.Dot(normal) < 0.0f)
++									axis = -axis;
++								const float tolerance = min(mCCDBody.mMaxPenetration, 0.04f * cDefaultCollisionTolerance);
++								const float travel = axis.Dot(mCCDBody.mDeltaPosition);
++								if (axis != Vec3::sZero() && abs(travel) <= tolerance)
++								{
++									const Body &moving = mBodyManager.GetBody(mCCDBody.mBodyID1);
++									auto support = [](const Body &inBody, Vec3Arg inAxis)
++									{
++										Vec3 local_axis = inBody.GetRotation().Conjugated() * inAxis;
++										return local_axis.Dot(inBody.GetShape()->GetLocalBounds().GetSupport(local_axis));
++									};
++									const float distance = axis.Dot(Vec3(body2.GetCenterOfMassPosition() - moving.GetCenterOfMassPosition()));
++									if (support(moving, axis) + support(body2, -axis) + max(0.0f, travel) <= distance + tolerance)
++										return;
++								}
++							}
+ 							// Check if we've already accepted all hits from this body
+ 							if (mValidateBodyPair)
+ 							{
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -30,6 +30,36 @@
+ {
+ 	// Gravity vector
+ 	const Vec3 cGravity = Vec3(0.0f, -9.81f, 0.0f);
++
++	TEST_CASE("TestLinearCastParallelToRoundedFloor")
++	{
++		// A rounded-box cast parallel to a flat floor can report a tilted normal at first
++		// contact. It must not block translation. A small upward step still must.
++		for (float rise : { 0.0f, 0.001f, 0.005f })
++		{
++			PhysicsTestContext c;
++			c.ZeroGravity();
++			PhysicsSettings settings = c.GetSystem()->GetPhysicsSettings();
++			settings.mLinearCastThreshold = 0.1f;
++			settings.mLinearCastMaxPenetration = 0.0001f;
++			c.GetSystem()->SetPhysicsSettings(settings);
++			c.CreateBox(RVec3(2, -0.5f + rise, 0), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, Vec3(2, 0.5f, 2), EActivation::DontActivate);
++			BodyCreationSettings box(new BoxShape(Vec3::sReplicate(0.5f)), RVec3(-0.5f, 0.5f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++			box.mMotionQuality = EMotionQuality::LinearCast;
++			box.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
++			box.mLinearVelocity = Vec3(9.75f, 0, 0);
++			box.mFriction = box.mLinearDamping = 0.0f;
++			Body &body = c.CreateBody(box, EActivation::Activate);
++			CHECK(c.SimulateSingleStep() == EPhysicsUpdateError::None);
++			if (rise == 0.0f)
++			{
++				CHECK(abs(body.GetLinearVelocity().GetY()) < 1.0e-4f);
++				CHECK(abs(float(body.GetPosition().GetX()) - (-0.5f + 9.75f * c.GetDeltaTime())) < 1.0e-4f);
++			}
++			else
++				CHECK(body.GetLinearVelocity().GetY() > 1.0f);
++		}
++	}
+ 
+ 	// Test the test framework's helper functions
+ 	TEST_CASE("TestPhysicsTestContext")

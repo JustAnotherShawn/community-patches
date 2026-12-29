@@ -1,0 +1,789 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -29,6 +29,7 @@
+ #include <Jolt/Physics/SoftBody/SoftBodyContactListener.h>
+ #include <Jolt/Geometry/RayAABox.h>
+ #include <Jolt/Geometry/ClosestPoint.h>
++#include <Jolt/Geometry/ClipPoly.h>
+ #include <Jolt/Core/JobSystem.h>
+ #include <Jolt/Core/TempAllocator.h>
+ #include <Jolt/Core/QuickSort.h>
+@@ -959,7 +960,7 @@
+ 						if (body_pairs_in_queue >= mStep->mMaxBodyPairsPerQueue)
+ 						{
+ 							// Buffer full, process the pair now
+-							mStep->mContext->mPhysicsSystem->ProcessBodyPair(mContactAllocator, inPair);
++							mStep->mContext->mPhysicsSystem->ProcessBodyPair(mContactAllocator, inPair, mStep->mContext->mStepDeltaTime);
+ 						}
+ 						else
+ 						{
+@@ -1034,7 +1035,7 @@
+ 				if (queue.mReadIdx.compare_exchange_strong(pair_idx, pair_idx + 1))
+ 				{
+ 					// Process the actual body pair
+-					ProcessBodyPair(contact_allocator, bp);
++					ProcessBodyPair(contact_allocator, bp, ioStep->mContext->mStepDeltaTime);
+ 					break;
+ 				}
+ 			}
+@@ -1063,7 +1064,152 @@
+ 	}
+ }
+ 
+-void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const BodyPair &inBodyPair)
++// Two rounded edges in the plane of travel have combined radius r, gap g and
++// normal angle a to the support plane normal. For a step of height h, their
++// core centres are r - h apart vertically, so r - h = (r + g) cos(a).
++// Estimate how much of the rise is reached in this step. This is local to
++// sliding contacts, not a sweep of the whole body.
++static bool sGetStepDirection(Vec3Arg inNormal, Vec3Arg inAxis, Vec3Arg inVelocity, float inDeltaTime, float inGap, float inHeight, Vec3 &outDirection)
++{
++	const float cosine = inNormal.Dot(inAxis);
++	Vec3 tangent = inAxis - cosine * inNormal;
++	const float sine = tangent.Length();
++	if (cosine <= 0.0f || cosine >= 1.0f || sine <= 0.0f)
++		return false;
++	tangent /= sine;
++
++	// Leave impacts and departures alone.
++	const float speed = -inVelocity.Dot(tangent);
++	const float travel = inDeltaTime * speed;
++	if (speed <= abs(inVelocity.Dot(inNormal)) || travel <= 0.0f)
++		return false;
++
++	const float radius = (inHeight + inGap * cosine) / (1.0f - cosine);
++	const float x = max(0.0f, (radius + inGap) * sine - travel);
++	if (x < radius)
++	{
++		// Use the secant over the step instead of the steep normal at the
++		// speculative point. Rationalize r - sqrt(r^2 - x^2) for small x.
++		const float rise = inHeight - Square(x) / (radius + Sqrt(max(0.0f, Square(radius) - Square(x))));
++		if (rise > 0.0f)
++		{
++			if (rise > travel)
++				return false;
++			outDirection = (travel * inNormal + rise * tangent).NormalizedOr(inNormal);
++			return true;
++		}
++	}
++	outDirection = inNormal;
++	return true;
++}
++
++/// A speculative contact between two edges acts along the line between the closest points. This also stops a body that only slides past
++/// the edge, e.g. a box that slides from one floor tile onto the next (a ghost collision). When the supporting faces of the two shapes are
++/// parallel, overlap and don't penetrate, their normal separates the shapes as well and the body can slide on. Use that normal when it doesn't
++/// need a bigger change in velocity.
++/// @return True when the contact was replaced
++static bool sPreferFaceNormalForSpeculativeContact(const Body &inBody1, const Body &inBody2, Vec3Arg inGravity, float inDeltaTime, const PhysicsSettings &inSettings, const CollideShapeResult &inResult, Vec3 &ioPenetrationAxis, float &ioPenetrationDepth, Vec3 &ioContactPointOn1, Vec3 &ioContactPointOn2)
++{
++	// Only for speculative contacts where both shapes have a polygon as supporting face
++	const ConvexShape::SupportingFace &face1 = inResult.mShape1Face, &face2 = inResult.mShape2Face;
++	if (inResult.mPenetrationDepth >= 0.0f || face1.size() < 3 || face2.size() < 3)
++		return false;
++	float axis_length = inResult.mPenetrationAxis.Length();
++	if (axis_length <= 0.0f)
++		return false;
++	Vec3 axis = inResult.mPenetrationAxis / axis_length;
++
++	// Get the normals of the faces, pointing from shape 1 to shape 2
++	auto get_normal = [axis](const ConvexShape::SupportingFace &inFace) {
++		Vec3 normal = Vec3::sZero();
++		for (ConvexShape::SupportingFace::size_type i = 2; i < inFace.size(); ++i)
++			normal += (inFace[i - 1] - inFace[0]).Cross(inFace[i] - inFace[0]);
++		normal = normal.NormalizedOr(Vec3::sZero());
++		return normal.Dot(axis) < 0.0f? -normal : normal;
++	};
++	// The moving body can tilt very slightly. Projecting a long tile onto that normal
++	// magnifies the tilt by the width of the tile. Use the plane of a floor that contacts
++	// cannot tilt (a static or kinematic body) when available.
++	const bool fixed_floor = !inBody2.IsDynamic();
++	const Vec3 n1 = get_normal(face1), n2 = get_normal(face2);
++	const Vec3 normal = fixed_floor? n2 : n1;
++	constexpr float cCosParallel = 0.9999f;
++	if (n1.Dot(n2) < cCosParallel)
++		return false;
++
++	// A nearly vertical edge normal can still kick a slider on a yawing floor.
++	// Momentary alignment is not enough for a freely rotating body. Only tighten
++	// the axis test when the slider cannot rotate and the faces are parallel.
++	const float axis_cos = normal.Dot(axis);
++	if (axis_cos >= cCosParallel)
++	{
++		constexpr EAllowedDOFs cRotation = EAllowedDOFs::RotationX | EAllowedDOFs::RotationY | EAllowedDOFs::RotationZ;
++		if (!inBody2.IsKinematic() || inBody2.GetAngularVelocity() == Vec3::sZero() || axis_cos >= 0.999999f || n1.Cross(n2).LengthSq() > 1.0e-8f
++			|| !inBody1.IsDynamic() || (inBody1.GetMotionProperties()->GetAllowedDOFs() & cRotation) != EAllowedDOFs::None)
++			return false;
++	}
++
++	// Distance between the faces, both are the part of their shape that is furthest along the normal
++	float max1 = -FLT_MAX, min2 = FLT_MAX;
++	for (Vec3 v : face1)
++		max1 = max(max1, v.Dot(normal));
++	for (Vec3 v : face2)
++		min2 = min(min2, v.Dot(normal));
++	float distance = min2 - max1;
++	const bool raised = distance < 0.0f && fixed_floor && inGravity.Dot(normal) > 0.0f
++		&& -distance + cDefaultCollisionTolerance < inSettings.mSpeculativeContactDistance;
++	if (distance < -inSettings.mManifoldTolerance && !raised)
++		return false;
++
++	// Velocity of body 2 relative to body 1 at the contact point (the points are relative to the center of mass of body 1).
++	// Gravity for this step has been applied already, a body at rest will lose it again through the contact that it rests on so leave it out.
++	Vec3 point = inResult.mContactPointOn1;
++	Vec3 velocity = inBody2.GetPointVelocityCOM(point + Vec3(inBody1.GetCenterOfMassPosition() - inBody2.GetCenterOfMassPosition())) - inBody1.GetPointVelocityCOM(point);
++	float gravity_factor = (inBody2.IsDynamic()? inBody2.GetMotionPropertiesUnchecked()->GetGravityFactor() : 0.0f) - (inBody1.IsDynamic()? inBody1.GetMotionPropertiesUnchecked()->GetGravityFactor() : 0.0f);
++	Vec3 gravity_step = gravity_factor * inDeltaTime * inGravity;
++	velocity -= gravity_step;
++
++	// Compare the change in velocity that both contacts ask for (zero when the contact will not do anything in this step).
++	// The solver does not see the distance between the closest points. It gets the contact points from the two faces, and
++	// those are only as far apart along the axis as the gap between the faces allows. That is what the original contact asks for.
++	float solver_gap = min(-inResult.mPenetrationDepth, max(0.0f, distance) / max(normal.Dot(axis), 1.0e-3f));
++	float delta_v = max(0.0f, -velocity.Dot(axis) - solver_gap / inDeltaTime);
++	float face_delta_v = max(0.0f, -velocity.Dot(normal) - max(0.0f, distance) / inDeltaTime);
++	if (face_delta_v > delta_v + 0.1f * gravity_step.Length())
++		return false;
++
++	// The faces must overlap, otherwise there is nothing that the body can rest on
++	ConvexShape::SupportingFace overlap;
++	ClipPolyVsPoly(face2, face1, normal, overlap);
++	if (overlap.size() < 3)
++		return false;
++
++	// Do not erase a genuine small step. Use the stationary face until the
++	// rounded edge is reached, then ask for just the rise over this step.
++	Vec3 direction;
++	if (raised && sGetStepDirection(normal, axis, velocity, inDeltaTime, -inResult.mPenetrationDepth, -distance, direction))
++	{
++		if (direction != normal)
++		{
++			ioPenetrationAxis = axis_length * direction;
++			ioPenetrationDepth = -distance;
++			// Keep the two witnesses consistent even if polygon clipping falls back to one point.
++			ioContactPointOn1 = point + (max1 - point.Dot(normal)) * normal;
++			ioContactPointOn2 = ioContactPointOn1 + (distance / direction.Dot(normal)) * direction;
++			return true;
++		}
++	}
++	else if (distance < -inSettings.mManifoldTolerance)
++		return false;
++
++	ioPenetrationAxis = axis_length * normal;
++	ioPenetrationDepth = -distance;
++	ioContactPointOn1 = point + (max1 - point.Dot(normal)) * normal;
++	ioContactPointOn2 = ioContactPointOn1 + distance * normal;
++	return true;
++}
++
++void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const BodyPair &inBodyPair, float inDeltaTime)
+ {
+ 	// Fetch body pair
+ 	Body *body1 = &mBodyManager.GetBody(inBodyPair.mBodyA);
+@@ -1137,6 +1283,76 @@
+ 			{
+ 			public:
+ 				Vec3				mFirstWorldSpaceNormal;
++				float				mSupportHeight;
++				float				mMinSupport = mSupportHeight;
++				float				mMaxSupport = mSupportHeight;
++
++				void				Prune(Vec3Arg inNormal)
++				{
++					ContactPoints &p = mRelativeContactPointsOn1, &q = mRelativeContactPointsOn2;
++					if (mMaxSupport - mMinSupport > 0.25f * cDefaultCollisionTolerance)
++					{
++						// On uneven ground the usual distance heuristic can select four
++						// separated points and discard the load-bearing part of the floor.
++						// Keep a support in each quadrant around the centre of mass. Prefer
++						// signed depth, allowing 1 mm per metre of lever arm for stability.
++						const Vec3 a = inNormal.GetNormalizedPerpendicular(), b = inNormal.Cross(a);
++						float best[4] = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
++						uint index[4] = { };
++						float deepest = -FLT_MAX;
++						uint anchor = 0, sector = 0;
++						for (uint i = 0; i < p.size(); ++i)
++						{
++							const float x = p[i].Dot(a), y = p[i].Dot(b);
++							const uint quadrant = (x < 0.0f? 1u : 0u) ^ (y < 0.0f? 3u : 0u);
++							const float depth = (p[i] - q[i]).Dot(inNormal);
++							if (depth > deepest)
++							{
++								deepest = depth;
++								anchor = i;
++								sector = quadrant;
++							}
++							const float score = depth + 0.001f * (abs(x) + abs(y));
++							if (score > best[quadrant])
++							{
++								best[quadrant] = score;
++								index[quadrant] = i;
++							}
++						}
++						if (*std::min_element(best, best + 4) > -FLT_MAX)
++						{
++							// A short lever arm must never erase the only raised tile.
++							if ((p[index[sector]] - q[index[sector]]).Dot(inNormal) < deepest)
++								index[sector] = anchor;
++							StaticArray<Vec3, 4> keep1, keep2;
++							for (uint i : index)
++							{
++								keep1.push_back(p[i]);
++								keep2.push_back(q[i]);
++							}
++							p = keep1;
++							q = keep2;
++							return;
++						}
++						// With partial coverage retain the area heuristic, restoring
++						// the deepest pair in place of its nearest neighbour if needed.
++						const Vec3 u = p[anchor], v = q[anchor];
++						PruneContactPoints(inNormal, p, q JPH_IF_DEBUG_RENDERER(, mBaseOffset));
++						uint closest = 0;
++						for (uint i = 0; i < p.size(); ++i)
++						{
++							if ((p[i] - q[i]).Dot(inNormal) >= deepest)
++								return;
++							if ((p[i] - u).LengthSq() < (p[closest] - u).LengthSq())
++								closest = i;
++						}
++						p[closest] = u;
++						q[closest] = v;
++						return;
++					}
++
++					PruneContactPoints(inNormal, p, q JPH_IF_DEBUG_RENDERER(, mBaseOffset));
++				}
+ 			};
+ 
+ 			// A temporary structure that allows us to keep track of the all manifolds between this body pair
+@@ -1146,10 +1362,11 @@
+ 			class ReductionCollideShapeCollector : public CollideShapeCollector
+ 			{
+ 			public:
+-								ReductionCollideShapeCollector(PhysicsSystem *inSystem, const Body *inBody1, const Body *inBody2) :
++								ReductionCollideShapeCollector(PhysicsSystem *inSystem, const Body *inBody1, const Body *inBody2, float inDeltaTime) :
+ 					mSystem(inSystem),
+ 					mBody1(inBody1),
+-					mBody2(inBody2)
++					mBody2(inBody2),
++					mDeltaTime(inDeltaTime)
+ 				{
+ 				}
+ 
+@@ -1184,18 +1401,78 @@
+ 						}
+ 					}
+ 
++					// Avoid ghost collisions
++					const PhysicsSettings &settings = mSystem->mPhysicsSettings;
++					Vec3 penetration_axis = inResult.mPenetrationAxis, contact_point1 = inResult.mContactPointOn1, contact_point2 = inResult.mContactPointOn2;
++					float penetration_depth = inResult.mPenetrationDepth;
++					sPreferFaceNormalForSpeculativeContact(*mBody1, *mBody2, mSystem->mGravity, mDeltaTime, settings, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2);
++
+ 					// Calculate normal
+-					Vec3 world_space_normal = inResult.mPenetrationAxis.Normalized();
++					Vec3 world_space_normal = penetration_axis.Normalized();
++
++					// Record the elevation of a level supporting surface, measured along
++					// gravity relative to body 1. Other contacts keep the usual reduction.
++					float support_height = FLT_MAX;
++					if (!mBody2->IsDynamic() && mBody2->GetShape()->GetType() == EShapeType::Compound
++						&& mBody1->GetShape()->GetType() == EShapeType::Convex
++						&& inResult.mShape2Face.size() >= 3 && mSystem->mGravity.Dot(world_space_normal) > 0.0f)
++					{
++						const Vec3 down = mSystem->mGravity.NormalizedOr(Vec3::sZero());
++						support_height = down.Dot(inResult.mShape2Face[0]);
++						for (Vec3 v : inResult.mShape2Face)
++							if (abs(down.Dot(v) - support_height) > cDefaultCollisionTolerance)
++							{
++								support_height = FLT_MAX;
++								break;
++							}
++					}
+ 
+ 					// Check if we can add it to an existing manifold
+ 					Manifolds::iterator manifold;
++					uint other_levels = 0;
+ 					float contact_normal_cos_max_delta_rot = mSystem->mPhysicsSettings.mContactNormalCosMaxDeltaRotation;
+ 					for (manifold = mManifolds.begin(); manifold != mManifolds.end(); ++manifold)
+ 						if (world_space_normal.Dot(manifold->mFirstWorldSpaceNormal) >= contact_normal_cos_max_delta_rot)
+ 						{
++							// Pruning across two levels can discard every point on the higher tile.
++							// Compare the fixed planes, not the penetration of the moving body.
++							// Reserve a quarter of the collision tolerance for transform roundoff.
++							if (support_height != FLT_MAX && manifold->mSupportHeight != FLT_MAX
++								&& inResult.mSubShapeID2 != manifold->mSubShapeID2)
++							{
++								const float lo = min(manifold->mMinSupport, support_height);
++								const float hi = max(manifold->mMaxSupport, support_height);
++								if (hi - lo > 0.25f * cDefaultCollisionTolerance)
++								{
++									// Keep both sides of a step. For extra nearly coplanar
++									// levels, bound the entire spread, not just the distance
++									// to the first tile encountered.
++									++other_levels;
++									// Parallel normals can share a constraint because the solver
++									// still computes separation for each retained point. Beyond
++									// the manifold tolerance require close alignment and keep
++									// the spread within both slop and speculative reach.
++									// A contact with a tilted normal is a tile that the body is about to climb. Sharing
++									// a constraint would average its normal with the level support and the body would
++									// only climb a part of the step, so levels only share when their normals agree.
++									// Even a small tilt can carry the initial rise of a translation-only slider.
++									// Use the cross product to resolve it when the rise exceeds contact tolerance.
++									constexpr EAllowedDOFs cRotation = EAllowedDOFs::RotationX | EAllowedDOFs::RotationY | EAllowedDOFs::RotationZ;
++									if (other_levels < 2 || world_space_normal.Dot(manifold->mFirstWorldSpaceNormal) < 0.999999f
++										|| (max(penetration_depth, manifold->mPenetrationDepth) > cDefaultCollisionTolerance
++											&& world_space_normal.Cross(manifold->mFirstWorldSpaceNormal).LengthSq() > 1.0e-8f
++											&& mBody1->IsDynamic() && (mBody1->GetMotionProperties()->GetAllowedDOFs() & cRotation) == EAllowedDOFs::None)
++										|| (hi - lo > settings.mManifoldTolerance
++											&& hi - lo > min(settings.mPenetrationSlop, settings.mSpeculativeContactDistance)))
++										continue;
++								}
++								manifold->mMinSupport = lo;
++								manifold->mMaxSupport = hi;
++							}
++
+ 							// Update average normal
+ 							manifold->mWorldSpaceNormal += world_space_normal;
+-							manifold->mPenetrationDepth = max(manifold->mPenetrationDepth, inResult.mPenetrationDepth);
++							manifold->mPenetrationDepth = max(manifold->mPenetrationDepth, penetration_depth);
+ 							break;
+ 						}
+ 					if (manifold == mManifolds.end())
+@@ -1210,50 +1487,50 @@
+ 									manifold = m;
+ 
+ 							// If this contacts penetration is smaller than the smallest manifold, we skip this contact
+-							if (inResult.mPenetrationDepth < manifold->mPenetrationDepth)
++							if (penetration_depth < manifold->mPenetrationDepth)
+ 								return;
+ 
+ 							// Replace the manifold
+-							*manifold = { { mBody1->GetCenterOfMassPosition(), world_space_normal, inResult.mPenetrationDepth, inResult.mSubShapeID1, inResult.mSubShapeID2, { }, { } }, world_space_normal };
++							*manifold = { { mBody1->GetCenterOfMassPosition(), world_space_normal, penetration_depth, inResult.mSubShapeID1, inResult.mSubShapeID2, { }, { } }, world_space_normal, support_height };
+ 						}
+ 						else
+ 						{
+ 							// Not full, create new manifold
+-							mManifolds.push_back({ { mBody1->GetCenterOfMassPosition(), world_space_normal, inResult.mPenetrationDepth, inResult.mSubShapeID1, inResult.mSubShapeID2, { }, { } }, world_space_normal });
++							mManifolds.push_back({ { mBody1->GetCenterOfMassPosition(), world_space_normal, penetration_depth, inResult.mSubShapeID1, inResult.mSubShapeID2, { }, { } }, world_space_normal, support_height });
+ 							manifold = mManifolds.end() - 1;
+ 						}
+ 					}
+ 
+ 					// Determine contact points
+-					const PhysicsSettings &settings = mSystem->mPhysicsSettings;
+-					ManifoldBetweenTwoFaces(inResult.mContactPointOn1, inResult.mContactPointOn2, inResult.mPenetrationAxis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold->mRelativeContactPointsOn1, manifold->mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, mBody1->GetCenterOfMassPosition()));
++					ManifoldBetweenTwoFaces(contact_point1, contact_point2, penetration_axis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold->mRelativeContactPointsOn1, manifold->mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, mBody1->GetCenterOfMassPosition()));
+ 
+ 					// Prune if we have more than 32 points (this means we could run out of space in the next iteration)
+ 					if (manifold->mRelativeContactPointsOn1.size() > 32)
+-						PruneContactPoints(manifold->mFirstWorldSpaceNormal, manifold->mRelativeContactPointsOn1, manifold->mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold->mBaseOffset));
++						manifold->Prune(manifold->mFirstWorldSpaceNormal);
+ 				}
+ 
+ 				PhysicsSystem *		mSystem;
+ 				const Body *		mBody1;
+ 				const Body *		mBody2;
++				float				mDeltaTime;
+ 				bool				mValidateBodyPair = true;
+ 				Manifolds			mManifolds;
+ 			};
+-			ReductionCollideShapeCollector collector(this, body1, body2);
++			ReductionCollideShapeCollector collector(this, body1, body2, inDeltaTime);
+ 
+ 			// Perform collision detection between the two shapes
+ 			mSimCollideBodyVsBody(*body1, *body2, transform1, transform2, settings, collector, shape_filter.GetFilter());
+ 
+ 			// Add the contacts
+ 			bool link_and_activate_bodies = true;
+-			for (ContactManifold &manifold : collector.mManifolds)
++			for (MyManifold &manifold : collector.mManifolds)
+ 			{
+ 				// Normalize the normal (is a sum of all normals from merged manifolds)
+ 				manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
+ 
+ 				// If we still have too many points, prune them now
+ 				if (manifold.mRelativeContactPointsOn1.size() > 4)
+-					PruneContactPoints(manifold.mWorldSpaceNormal, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
++					manifold.Prune(manifold.mWorldSpaceNormal);
+ 
+ 				// Actually add the contact points to the manager
+ 				mContactManager.AddContactConstraint(ioContactAllocator, link_and_activate_bodies, body_pair_handle, *body1, *body2, manifold);
+@@ -1267,12 +1544,13 @@
+ 			class NonReductionCollideShapeCollector : public CollideShapeCollector
+ 			{
+ 			public:
+-								NonReductionCollideShapeCollector(PhysicsSystem *inSystem, ContactAllocator &ioContactAllocator, Body *inBody1, Body *inBody2, const ContactConstraintManager::BodyPairHandle &inPairHandle) :
++								NonReductionCollideShapeCollector(PhysicsSystem *inSystem, ContactAllocator &ioContactAllocator, Body *inBody1, Body *inBody2, const ContactConstraintManager::BodyPairHandle &inPairHandle, float inDeltaTime) :
+ 					mSystem(inSystem),
+ 					mContactAllocator(ioContactAllocator),
+ 					mBody1(inBody1),
+ 					mBody2(inBody2),
+-					mBodyPairHandle(inPairHandle)
++					mBodyPairHandle(inPairHandle),
++					mDeltaTime(inDeltaTime)
+ 				{
+ 				}
+ 
+@@ -1311,13 +1589,16 @@
+ 					ContactManifold manifold;
+ 					manifold.mBaseOffset = mBody1->GetCenterOfMassPosition();
+ 					const PhysicsSettings &settings = mSystem->mPhysicsSettings;
+-					ManifoldBetweenTwoFaces(inResult.mContactPointOn1, inResult.mContactPointOn2, inResult.mPenetrationAxis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
++					Vec3 penetration_axis = inResult.mPenetrationAxis, contact_point1 = inResult.mContactPointOn1, contact_point2 = inResult.mContactPointOn2;
++					float penetration_depth = inResult.mPenetrationDepth;
++					sPreferFaceNormalForSpeculativeContact(*mBody1, *mBody2, mSystem->mGravity, mDeltaTime, settings, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2); // Avoid ghost collisions
++					ManifoldBetweenTwoFaces(contact_point1, contact_point2, penetration_axis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
+ 
+ 					// Calculate normal
+-					manifold.mWorldSpaceNormal = inResult.mPenetrationAxis.Normalized();
++					manifold.mWorldSpaceNormal = penetration_axis.Normalized();
+ 
+ 					// Store penetration depth
+-					manifold.mPenetrationDepth = inResult.mPenetrationDepth;
++					manifold.mPenetrationDepth = penetration_depth;
+ 
+ 					// Prune if we have more than 4 points
+ 					if (manifold.mRelativeContactPointsOn1.size() > 4)
+@@ -1338,8 +1619,9 @@
+ 				ContactConstraintManager::BodyPairHandle mBodyPairHandle;
+ 				bool				mValidateBodyPair = true;
+ 				bool				mLinkAndActivateBodies = true;
++				float				mDeltaTime;
+ 			};
+-			NonReductionCollideShapeCollector collector(this, ioContactAllocator, body1, body2, body_pair_handle);
++			NonReductionCollideShapeCollector collector(this, ioContactAllocator, body1, body2, body_pair_handle, inDeltaTime);
+ 
+ 			// Perform collision detection between the two shapes
+ 			mSimCollideBodyVsBody(*body1, *body2, transform1, transform2, settings, collector, shape_filter.GetFilter());
+diff --git a/Jolt/Physics/PhysicsSystem.h b/Jolt/Physics/PhysicsSystem.h
+--- a/Jolt/Physics/PhysicsSystem.h
++++ b/Jolt/Physics/PhysicsSystem.h
+@@ -300,7 +300,7 @@
+ 	using ContactAllocator = ContactConstraintManager::ContactAllocator;
+ 
+ 	/// Process narrow phase for a single body pair
+-	void						ProcessBodyPair(ContactAllocator &ioContactAllocator, const BodyPair &inBodyPair);
++	void						ProcessBodyPair(ContactAllocator &ioContactAllocator, const BodyPair &inBodyPair, float inDeltaTime);
+ 
+ 	/// This helper batches up bodies that need to put to sleep to avoid contention on the activation mutex
+ 	class BodiesToSleep;
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -2694,4 +2694,299 @@
+ 				CHECK(!b->IsActive());
+ 		}
+ 	}
++
++	TEST_CASE("TestSlideOntoSmallRaisedTile")
++	{
++		// First climb the rounded edge, then stay on the raised plane while both tiles
++		// still support the mover. Rotation is locked to isolate the vertical constraint.
++		for (bool cylinder : { false, true })
++			for (float speed : { 0.75f, 3.0f })
++			{
++				PhysicsTestContext c;
++				constexpr float cRise = 0.0005f;
++				StaticCompoundShapeSettings floor;
++				floor.SetEmbedded();
++				floor.AddShape(Vec3(-1.5f, 0, 0), Quat::sIdentity(), new BoxShape(Vec3(1.5f, 0.5f, 2.0f), 0.05f));
++				floor.AddShape(Vec3(1.5f, cRise, 0), Quat::sIdentity(), new BoxShape(Vec3(1.5f, 0.5f, 2.0f), 0.05f));
++				c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++				Shape *shape = cylinder? static_cast<Shape *>(new CylinderShape(0.5f, 0.5f, 0.05f)) : new BoxShape(Vec3::sReplicate(0.5f), 0.05f);
++				BodyCreationSettings settings(shape, RVec3(-0.6f, 1, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY;
++				settings.mLinearVelocity = Vec3(speed, 0, 0);
++				settings.mLinearDamping = settings.mFriction = settings.mRestitution = 0.0f;
++				settings.mAllowSleeping = false;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				float peak = 0.0f;
++				for (int i = 0; i < 120 && body.GetPosition().GetX() < 0.65f; ++i)
++				{
++					c.SimulateSingleStep();
++					peak = max(peak, float(body.GetPosition().GetY()) - 1.0f);
++				}
++				CHECK(body.GetPosition().GetX() >= 0.65f);
++				CHECK(peak < 0.001f);
++				CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()) - 1.0f, cRise, 0.0001f);
++			}
++	}
++
++	TEST_CASE("TestHighestInteriorTileSupportsPlate")
++	{
++		// Only Y translation is possible, so the top of the highest tile is the
++		// exact support height, even though the lower corners have longer arms.
++		PhysicsTestContext c;
++		StaticCompoundShapeSettings floor;
++		floor.SetEmbedded();
++		for (int i = 0; i < 25; ++i)
++		{
++			float h = i == 13? 0.0009f : float(i % 2) * 0.0001f;
++			floor.AddShape(Vec3(float(i / 5 - 2) * 0.5f, h - 0.5f, float(i % 5 - 2) * 0.5f), Quat::sIdentity(), new BoxShape(Vec3(0.25f, 0.5f, 0.25f), 0.05f));
++		}
++		c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++		BodyCreationSettings settings(new BoxShape(Vec3(1.3f, 0.2f, 1.3f), 0.025f), RVec3(0, 0.202f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++		settings.mAllowedDOFs = EAllowedDOFs::TranslationY;
++		settings.mAllowSleeping = false;
++		settings.mLinearDamping = settings.mFriction = settings.mRestitution = 0.0f;
++		Body &body = c.CreateBody(settings, EActivation::Activate);
++		for (int i = 0; i < 60; ++i)
++			c.SimulateSingleStep();
++		CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()), 0.2009f, 0.0001f);
++	}
++
++	TEST_CASE("TestUnevenCompoundSupportBudget")
++	{
++		// A plate spans many levels inside 1 and 10 mm bands. Eight constraints for a
++		// single pair should suffice even when the plate travels over the tiles.
++		for (float step : { 0.00005f, 0.0005f })
++			for (float speed : { 0.0f, 3.0f })
++			{
++				PhysicsTestContext c(1.0f / 60.0f, 1, 0, 16, 64, 8);
++				StaticCompoundShapeSettings floor;
++				floor.SetEmbedded();
++				for (int i = 0; i < 8; ++i)
++					for (int j = 0; j < 8; ++j)
++					{
++						float h = float((i * 8 + j) % 20) * step;
++						floor.AddShape(Vec3((float(i) - 3.5f) * 0.25f, h - 0.5f, (float(j) - 3.5f) * 0.25f), Quat::sIdentity(), new BoxShape(Vec3(0.125f, 0.5f, 0.125f), 0.025f));
++					}
++				c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++				BodyCreationSettings settings(new BoxShape(Vec3(0.7f, 0.2f, 0.7f), 0.05f), RVec3(0, 0.20105f + 19.0f * step, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = Vec3(speed, 0, 0);
++				settings.mLinearDamping = settings.mFriction = 0.0f;
++				settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				EPhysicsUpdateError errors = EPhysicsUpdateError::None;
++				for (int i = 0; i < 5; ++i)
++					errors |= c.SimulateSingleStep();
++				CHECK(errors == EPhysicsUpdateError::None);
++				CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()), 0.2f + 19.0f * step, 0.0002f);
++				CHECK_APPROX_EQUAL(float(body.GetPosition().GetX()), speed * 5.0f / 60.0f, 0.0001f);
++			}
++	}
++
++	TEST_CASE("TestSlideOverUnevenTilesWithFreeRotation")
++	{
++		// A cylinder that can rotate slides over tiles whose tops differ by up to 1 mm. It rocks a little, so now and then the edge of the
++		// next tile comes up while that side of the cylinder moves down. The contact with that tile must still act along the face of the
++		// tile and not along the line between the two rounded edges, or the cylinder is thrown up by centimetres.
++		PhysicsTestContext c;
++		StaticCompoundShapeSettings floor;
++		floor.SetEmbedded();
++		for (int i = 0; i < 24; ++i)
++			for (int j = 0; j < 5; ++j)
++			{
++				float h = i < 4? 0.0f : 0.001f * float((i * 7 + j * 13 + i * j * 5 + 42) % 17) / 16.0f;
++				floor.AddShape(Vec3(0.25f * float(i), h - 0.5f, 0.25f * float(j - 2)), Quat::sIdentity(), new BoxShape(Vec3(0.125f, 0.5f, 0.125f), 0.05f));
++			}
++		c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++		BodyCreationSettings settings(new CylinderShape(0.2f, 0.44f, 0.05f), RVec3(0.3f, 0.2f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++		settings.mLinearVelocity = Vec3(3, 0, 0);
++		settings.mLinearDamping = settings.mAngularDamping = settings.mFriction = settings.mRestitution = 0.0f;
++		settings.mAllowSleeping = false;
++		Body &body = c.CreateBody(settings, EActivation::Activate);
++		float highest = 0.0f, slowest = 3.0f;
++		for (int i = 0; i < 90; ++i)
++		{
++			c.SimulateSingleStep();
++			highest = max(highest, float(body.GetPosition().GetY()) - 0.2f);
++			slowest = min(slowest, body.GetLinearVelocity().GetX());
++		}
++		CHECK(highest < 0.003f); // The highest tile is at 1 mm
++		CHECK(slowest > 2.9f);
++	}
++
++	TEST_CASE("TestShallowNormalClimbsStairWithoutLaunch")
++	{
++		// A cylinder moves diagonally over steps 0.5 mm high. At the second
++		// step the tiny initial rise must not be averaged with the support.
++		PhysicsTestContext c;
++		StaticCompoundShapeSettings floor;
++		floor.SetEmbedded();
++		for (int i = 3; i >= 0; --i)
++		{
++			float x0 = i == 0? -6.0f : 0.5f * float(i - 1);
++			float x1 = i == 3? 7.0f : 0.5f * float(i);
++			floor.AddShape(Vec3(0.5f * (x0 + x1), 0.0005f * float(i) - 0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.5f * (x1 - x0), 0.5f, 8.0f), 0.05f));
++		}
++		c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++		constexpr float cHeight = 0.455446184f;
++		BodyCreationSettings settings(new CylinderShape(cHeight, 0.419484198f, 0.05f), RVec3(-1.73282385f, cHeight, -1.00044632f), Quat(0, 0.963080943f, 0, -0.269212067f), EMotionType::Dynamic, Layers::MOVING);
++		settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
++		settings.mLinearVelocity = Vec3(2.78637981f, 0, 1.6087172f);
++		settings.mLinearDamping = settings.mAngularDamping = settings.mFriction = settings.mRestitution = 0.0f;
++		settings.mAllowSleeping = false;
++		Body &body = c.CreateBody(settings, EActivation::Activate);
++		float peak = 0;
++		for (int i = 0; i < 96; ++i)
++		{
++			c.SimulateSingleStep();
++			peak = max(peak, float(body.GetPosition().GetY()) - cHeight);
++		}
++		CHECK(peak < 0.0025f);
++		CHECK(body.GetPosition().GetX() > 2.5f);
++		CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()) - cHeight, 0.0015f, 0.0001f);
++	}
++
++	TEST_CASE("TestClimbStepsWithTilesInAnyOrder")
++	{
++		// Three steps of 0.5 mm. The box lies on three levels at once while it climbs. The tile that it is about to climb has a tilted
++		// contact normal, which must not be averaged with the level support of the other tiles, in whatever order the tiles are
++		// added to the compound and however the box is turned.
++		for (bool reverse : { false, true })
++			for (float yaw : { 0.0f, 30.0f })
++			{
++				PhysicsTestContext c;
++				StaticCompoundShapeSettings floor;
++				floor.SetEmbedded();
++				for (int i = 0; i < 4; ++i)
++				{
++					int tile = reverse? 3 - i : i;
++					float x0 = tile == 0? -6.0f : 0.5f * float(tile - 1), x1 = tile == 3? 7.0f : 0.5f * float(tile);
++					floor.AddShape(Vec3(0.5f * (x0 + x1), 0.0005f * float(tile) - 0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.5f * (x1 - x0), 0.5f, 2.0f), 0.05f));
++				}
++				c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++				BodyCreationSettings settings(new BoxShape(Vec3(0.45f, 0.4f, 0.45f), 0.05f), RVec3(-1.375f, 0.4f, 0), Quat::sRotation(Vec3::sAxisY(), DegreesToRadians(yaw)), EMotionType::Dynamic, Layers::MOVING);
++				settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY;
++				settings.mLinearVelocity = Vec3(1.0f, 0, 0);
++				settings.mLinearDamping = settings.mFriction = settings.mRestitution = 0.0f;
++				settings.mAllowSleeping = false;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				for (int i = 0; i < 600 && body.GetPosition().GetX() < 2.7f; ++i)
++					c.SimulateSingleStep();
++				CHECK(body.GetPosition().GetX() >= 2.7f);
++				CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()) - 0.4f, 0.0015f, 0.0001f);
++			}
++	}
++
++	TEST_CASE("TestSlideOntoSmallRaisedTileOnMovingPlatform")
++	{
++		// The same climb on a kinematic floor that moves sideways under the body, e.g. a moving platform or a conveyor.
++		// The floor of a platform is as fixed as that of a static body, so the 0.5 mm step must not disappear.
++		for (bool cylinder : { false, true })
++			for (float speed : { 0.75f, 3.0f })
++			{
++				PhysicsTestContext c;
++				constexpr float cRise = 0.0005f;
++				StaticCompoundShapeSettings floor;
++				floor.SetEmbedded();
++				floor.AddShape(Vec3(-1.5f, 0, 0), Quat::sIdentity(), new BoxShape(Vec3(1.5f, 0.5f, 4.0f), 0.05f));
++				floor.AddShape(Vec3(1.5f, cRise, 0), Quat::sIdentity(), new BoxShape(Vec3(1.5f, 0.5f, 4.0f), 0.05f));
++				Body &platform = c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, EMotionQuality::Discrete, Layers::MOVING, EActivation::Activate);
++				platform.SetLinearVelocity(Vec3(0, 0, 0.5f));
++
++				Shape *shape = cylinder? static_cast<Shape *>(new CylinderShape(0.5f, 0.5f, 0.05f)) : new BoxShape(Vec3::sReplicate(0.5f), 0.05f);
++				BodyCreationSettings settings(shape, RVec3(-0.6f, 1, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY;
++				settings.mLinearVelocity = Vec3(speed, 0, 0);
++				settings.mLinearDamping = settings.mFriction = settings.mRestitution = 0.0f;
++				settings.mAllowSleeping = false;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				float peak = 0.0f;
++				for (int i = 0; i < 120 && body.GetPosition().GetX() < 0.65f; ++i)
++				{
++					c.SimulateSingleStep();
++					peak = max(peak, float(body.GetPosition().GetY()) - 1.0f);
++				}
++				CHECK(body.GetPosition().GetX() >= 0.65f);
++				CHECK(peak < 0.001f);
++				CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()) - 1.0f, cRise, 0.0001f);
++			}
++	}
++
++	TEST_CASE("TestSlideOverSeamOnYawingPlatform")
++	{
++		// A level platform turning around Y does not move the support plane vertically.
++		// Offset the centre from the axis and sample both sides of the seam.
++		for (bool raised : { false, true })
++		{
++			PhysicsTestContext c;
++			const float rise = raised? 0.0005f : 0.0f;
++			StaticCompoundShapeSettings floor;
++			floor.SetEmbedded();
++			floor.AddShape(Vec3(-2, 0, 0), Quat::sIdentity(), new BoxShape(Vec3(2, 0.5f, 4), 0.05f));
++			floor.AddShape(Vec3(2, rise, 0), Quat::sIdentity(), new BoxShape(Vec3(2, 0.5f, 4), 0.05f));
++			Body &platform = c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, EMotionQuality::Discrete, Layers::MOVING, EActivation::Activate);
++			platform.SetAngularVelocity(Vec3(0, -0.35f, 0));
++
++			// With 5 cm of travel per tick these phases put the edge just off the face normal.
++			float phase = raised? 0.5625f : 0.25f;
++			Shape *shape = raised? static_cast<Shape *>(new BoxShape(Vec3::sReplicate(0.5f), 0.05f)) : new CylinderShape(0.5f, 0.5f, 0.05f);
++			BodyCreationSettings settings(shape, RVec3(-0.8f - 0.05f * phase, 1, 0.125f), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++			settings.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
++			settings.mLinearVelocity = Vec3(3, 0, 0);
++			settings.mLinearDamping = settings.mFriction = settings.mRestitution = 0.0f;
++			settings.mAllowSleeping = false;
++			Body &body = c.CreateBody(settings, EActivation::Activate);
++			float peak = 0.0f;
++			for (int i = 0; i < 36; ++i)
++			{
++				c.SimulateSingleStep();
++				peak = max(peak, float(body.GetPosition().GetY()) - 1.0f);
++			}
++			Vec3 local = platform.GetRotation().Conjugated() * Vec3(body.GetPosition() - platform.GetPosition());
++			CHECK(local.GetX() >= 0.8f);
++			CHECK(peak < 0.001f);
++			CHECK_APPROX_EQUAL(local.GetY() - 1.0f, rise, 0.0001f);
++		}
++	}
++
++	TEST_CASE("TestSlideOverSeamBetweenBoxes")
++	{
++		// A cylinder slides without friction from one box onto the next. Both boxes and the cylinder have the default convex radius,
++		// so the rounded edges come close to each other but never touch and nothing should happen. With a step of 5 cm between
++		// the boxes the cylinder really hits the second box.
++		for (float step : { 0.0f, 0.05f })
++		{
++			PhysicsTestContext c;
++			StaticCompoundShapeSettings floor;
++			floor.SetEmbedded();
++			floor.AddShape(Vec3(-1.5f, -0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(1.5f, 0.5f, 4.0f)));
++			floor.AddShape(Vec3(1.5f, -0.5f + step, 0), Quat::sIdentity(), new BoxShape(Vec3(1.5f, 0.5f, 4.0f)));
++			c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++			BodyCreationSettings settings(new CylinderShape(0.5f, 0.4f), RVec3(-1.0f, 0.5f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++			settings.mLinearVelocity = Vec3(3, 0, 0);
++			settings.mFriction = 0.0f;
++			settings.mLinearDamping = 0.0f;
++			settings.mAngularDamping = 0.0f;
++			settings.mAllowSleeping = false;
++			Body &body = c.CreateBody(settings, EActivation::Activate);
++
++			float max_height = 0.0f;
++			for (int i = 0; i < 30; ++i)
++			{
++				c.SimulateSingleStep();
++				max_height = max(max_height, float(body.GetPosition().GetY()) - 0.5f);
++			}
++
++			if (step == 0.0f)
++			{
++				CHECK(max_height < 1.0e-3f);
++				CHECK_APPROX_EQUAL(body.GetLinearVelocity(), Vec3(3, 0, 0), 1.0e-3f);
++			}
++			else
++				CHECK(max_height > 0.04f);
++		}
++	}
+ }
+diff --git a/Docs/ReleaseNotes.md b/Docs/ReleaseNotes.md
+--- a/Docs/ReleaseNotes.md
++++ b/Docs/ReleaseNotes.md
+@@ -15,6 +15,8 @@
+ * Installing Jolt now also installs `JoltConfigVersion.cmake`, so that `find_package` can be used with a version, e.g. `find_package(Jolt 5.8)`. Any installed version with the same major version that is equal to or newer than the requested version is accepted. Use a range to be more strict, e.g. `find_package(Jolt 5.8...<5.9)`.
+ 
+ ### Bug fixes
++
++* Reduced speculative impulses when sliding over rounded tile edges. Keep both sides of a step on static and kinematic compound floors. Additional levels within the manifold tolerance can share a constraint, as can nearly parallel contacts within both slop and speculative reach. This may still increase contact counts and change callbacks.
+ 
+ * Floating point exceptions are now disabled while executing compute shaders on the CPU. GPUs don't raise FP exceptions and MSVC can vectorize the emulated shader code using SIMD lanes with uninitialized data, causing spurious FP exceptions (e.g. an overflow in `HairGridNormalize`).
+ * `JobSystemThreadPool` could run out of jobs ("No jobs available!" assert) when its worker threads didn't get scheduled, e.g. when there were more worker threads than CPU cores available to the process. The assert is a trace now and the underlying issue has been fixed.

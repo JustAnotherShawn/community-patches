@@ -1,0 +1,259 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1438,7 +1438,6 @@
+ 				float				mMinSupport = mSupportHeight;
+ 				float				mMaxSupport = mSupportHeight;
+ 				bool				mHasSupport = false;
+-				bool				mMerged = false;
+ 
+ 				void				Prune(Vec3Arg inNormal)
+ 				{
+@@ -1687,8 +1686,6 @@
+ 								manifold->mMinSupport = lo;
+ 								manifold->mMaxSupport = hi;
+ 							}
+-
+-							manifold->mMerged = true;
+ 
+ 							// Update average normal
+ 							manifold->mWorldSpaceNormal += world_space_normal;
+@@ -1711,6 +1708,7 @@
+ 								return;
+ 
+ 							// Replace the manifold
++							mAllHits = false;
+ 							*manifold = { { mBody1->GetCenterOfMassPosition(), world_space_normal, penetration_depth, inResult.mSubShapeID1, inResult.mSubShapeID2, { }, { } }, world_space_normal, support_height };
+ 						}
+ 						else
+@@ -1723,6 +1721,12 @@
+ 
+ 					manifold->mHasSupport |= supported;
+ 
++					// Remember the separate hits, a manifold only knows its first sub shape
++					if (mHits.size() < mHits.capacity())
++						mHits.push_back({ inResult.mSubShapeID1, inResult.mSubShapeID2, world_space_normal, penetration_depth, support_height, uint(manifold - mManifolds.begin()) });
++					else
++						mAllHits = false;
++
+ 					// Determine contact points
+ 					ManifoldBetweenTwoFaces(contact_point1, contact_point2, penetration_axis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold->mRelativeContactPointsOn1, manifold->mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, mBody1->GetCenterOfMassPosition()));
+ 
+@@ -1731,11 +1735,23 @@
+ 						manifold->Prune(manifold->mFirstWorldSpaceNormal);
+ 				}
+ 
++				struct Hit
++				{
++					SubShapeID		mSubShapeID1;
++					SubShapeID		mSubShapeID2;
++					Vec3			mNormal;
++					float			mPenetrationDepth;
++					float			mSupportHeight;
++					uint			mManifold;
++				};
++
+ 				PhysicsSystem *		mSystem;
+ 				const Body *		mBody1;
+ 				const Body *		mBody2;
+ 				float				mDeltaTime;
+ 				bool				mValidateBodyPair = true;
++				bool				mAllHits = true;					///< If mHits contains every hit
++				StaticArray<Hit, 32> mHits;
+ 				uint				mHitCount = 0;
+ 				bool				mGap = false;
+ 				Vec3				mGapPoint1, mGapPoint2, mGapAxis;
+@@ -1791,19 +1807,12 @@
+ 			// A body can straddle a step behind it and a level joint ahead.
+ 			// Look for a supported neighbour along this exact edge. A gap,
+ 			// an offset or a different level needs its own contact.
+-			auto internal_edge = [&](const MyManifold &inRim)
++			auto internal_edge = [&](const ReductionCollideShapeCollector::Hit &inRim)
+ 			{
+-				if (inRim.mMerged || inRim.mPenetrationDepth >= -cDefaultCollisionTolerance || collector.mManifolds.size() < 2
+-					|| !body2->IsStatic() || body2->GetShape()->GetType() != EShapeType::Compound
+-					|| body1->IsSensor() || body2->IsSensor())
++				if (inRim.mPenetrationDepth >= -cDefaultCollisionTolerance)
+ 					return false;
+-				// Only use a polygonal base. The supporting polygon of a
+-				// cylinder approximates its circular rim and can miss the joint.
+-				const EShapeSubType type = body1->GetShape()->GetSubType();
+-				if (type != EShapeSubType::Box && type != EShapeSubType::ConvexHull)
+-					return false;
+ 				const Vec3 down = mGravity.NormalizedOr(Vec3::sZero());
+-				const Vec3 n = inRim.mFirstWorldSpaceNormal;
++				const Vec3 n = inRim.mNormal;
+ 				const float cosine = down.Dot(n);
+ 				if (cosine <= 0.0f || cosine >= 0.9f)
+ 					return false;
+@@ -1823,8 +1832,16 @@
+ 				Shape::SupportingFace rim, base;
+ 				if (!top(inRim.mSubShapeID2, rim))
+ 					return false;
++
++				// Tops at the same height differ by the rounding of their transforms, which grows with the distance to the center of the floor.
++				// Along the floor a slit up to the collision tolerance is closed, a body that rests on both sides can't drop into it.
++				const Vec3 floor_offset = Vec3(body2->GetCenterOfMassPosition() - offset);
++				float size = max(1.0f, floor_offset.Abs().ReduceMax());
++				for (Vec3 p : rim)
++					size = max(size, max(p.Abs().ReduceMax(), (p - floor_offset).Abs().ReduceMax()));
+ 				const float height = rim[0].Dot(down);
+-				const float tolerance = 4.0f * FLT_EPSILON * max(1.0f, abs(height));
++				const float tolerance = min(4.0f * FLT_EPSILON * size, 0.25f * cDefaultCollisionTolerance);
++				const float slit = max(8.0f * FLT_EPSILON * size, cDefaultCollisionTolerance);
+ 				for (Vec3 p : rim)
+ 					if (abs(p.Dot(down) - height) > tolerance)
+ 						return false;
+@@ -1840,26 +1857,85 @@
+ 					|| ((deviation > tolerance || body1->GetAngularVelocity() != Vec3::sZero())
+ 						&& inDeltaTime * body1->GetLinearVelocity().Dot(n) < -inRim.mPenetrationDepth))
+ 					return false;
+-				for (const MyManifold &m : collector.mManifolds)
++
++				// Find the edge of the tile that faces the body and the part of it that is in the way of the base
++				uint edge = 0;
++				while (edge < 4 && (rim[(edge + 3) % 4] - rim[edge]).NormalizedOr(Vec3::sZero()).Dot(across) < 0.99999f)
++					++edge;
++				if (edge == 4)
++					return false;
++				// Measure along the edge itself. The contact normal is accurate enough to find the edge, but at the end of a long tile its rounding adds up.
++				const Vec3 origin = rim[edge];
++				const Vec3 along = (rim[(edge + 1) % 4] - origin).NormalizedOr(Vec3::sZero());
++				const Vec3 side = rim[(edge + 3) % 4] - origin;
++				const Vec3 inward = (side - side.Dot(along) * along).NormalizedOr(Vec3::sZero());
++				const float end = (rim[(edge + 1) % 4] - origin).Length();
++				float base_min = FLT_MAX, base_max = -FLT_MAX;
++				for (Vec3 p : base)
+ 				{
+-					if (m.mPenetrationDepth < -tolerance || m.mFirstWorldSpaceNormal.Dot(down) < 0.99999f
+-						|| m.mSubShapeID2 == inRim.mSubShapeID2 || abs(m.mSupportHeight - height) > tolerance)
++					const float d = (p - origin).Dot(along);
++					base_min = min(base_min, d);
++					base_max = max(base_max, d);
++				}
++				float covered = max(0.0f, base_min);
++				const float needed = min(end, base_max);
++				if (needed <= covered)
++					return false;
++
++				// It must be covered by level tiles that end at the same line, and the body must rest on that level. How the floor is cut into
++				// tiles does not matter. A body that rocks a little can hover over one of them, so not every tile has to carry it.
++				bool supported = false;
++				struct Interval { float mStart, mEnd; };
++				StaticArray<Interval, 32> intervals; // One per hit
++				for (const ReductionCollideShapeCollector::Hit &hit : collector.mHits)
++				{
++					if (hit.mNormal.Dot(down) < 0.99999f || hit.mSubShapeID2 == inRim.mSubShapeID2 || hit.mSupportHeight == FLT_MAX || abs(hit.mSupportHeight - height) > tolerance)
+ 						continue;
++					supported |= collector.mManifolds[hit.mManifold].mPenetrationDepth >= -0.25f * cDefaultCollisionTolerance;
+ 					Shape::SupportingFace support_face;
+-					if (!top(m.mSubShapeID2, support_face))
++					if (!top(hit.mSubShapeID2, support_face))
+ 						continue;
+ 					for (uint i = 0; i < 4; ++i)
+ 					{
+-						const Vec3 a = rim[i], b = rim[(i + 1) % 4];
+-						if ((rim[(i + 3) % 4] - a).NormalizedOr(Vec3::sZero()).Dot(across) < 0.99999f)
++						const Vec3 a = support_face[i] - origin, b = support_face[(i + 1) % 4] - origin;
++						if (abs(a.Dot(inward)) > slit || abs(b.Dot(inward)) > slit
++							|| (support_face[(i + 2) % 4] - origin).Dot(inward) >= -slit)
+ 							continue;
+-						for (uint j = 0; j < 4; ++j)
+-							if ((a - support_face[j]).LengthSq() <= Square(tolerance)
+-								&& (b - support_face[(j + 3) % 4]).LengthSq() <= Square(tolerance))
+-								return true;
++						const float t1 = a.Dot(along), t2 = b.Dot(along);
++						intervals.push_back({ min(t1, t2), max(t1, t2) });
++						break;
+ 					}
+ 				}
+-				return false;
++				for (bool progress = true; progress && covered < needed - slit; )
++				{
++					progress = false;
++					for (const Interval &i : intervals)
++						if (i.mStart <= covered + slit && i.mEnd > covered + slit)
++						{
++							covered = i.mEnd;
++							progress = true;
++						}
++				}
++				return supported && covered >= needed - slit;
++			};
++
++			// All tiles that share a manifold must be internal
++			auto internal_manifold = [&](const MyManifold &inManifold)
++			{
++				if (!collector.mAllHits || collector.mManifolds.size() < 2 || inManifold.mPenetrationDepth >= -cDefaultCollisionTolerance
++					|| !body2->IsStatic() || body2->GetShape()->GetType() != EShapeType::Compound
++					|| body1->IsSensor() || body2->IsSensor())
++					return false;
++				// Only use a polygonal base. The supporting polygon of a
++				// cylinder approximates its circular rim and can miss the joint.
++				const EShapeSubType type = body1->GetShape()->GetSubType();
++				if (type != EShapeSubType::Box && type != EShapeSubType::ConvexHull)
++					return false;
++				const uint index = uint(&inManifold - collector.mManifolds.data());
++				for (const ReductionCollideShapeCollector::Hit &hit : collector.mHits)
++					if (hit.mManifold == index && !internal_edge(hit))
++						return false;
++				return true;
+ 			};
+ 
+ 			// Add the contacts
+@@ -1885,7 +1961,7 @@
+ 						continue;
+ 					manifold.mWorldSpaceNormal = mGravity.Normalized();
+ 				}
+-				else if (internal_edge(manifold))
++				else if (internal_manifold(manifold))
+ 					continue;
+ 				else
+ 					manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -3192,6 +3192,43 @@
+ 			}
+ 	}
+ 
++	TEST_CASE("TestLevelJointInAnyTilePattern")
++	{
++		// A box slides over a level joint while its back is still over a lower tile. The floor is cut into tiles in different ways.
++		// The joint is closed in all of them, so the box must not notice it.
++		enum class EPattern { Plain, Grid, Bricks, Wide, Narrow };
++		for (EPattern pattern : { EPattern::Plain, EPattern::Grid, EPattern::Bricks, EPattern::Wide, EPattern::Narrow })
++			for (float step : { 0.0f, 0.001f })
++			{
++				PhysicsTestContext c;
++				constexpr float cHalf = 0.1875f;
++				StaticCompoundShapeSettings floor;
++				floor.SetEmbedded();
++				auto add_row = [&floor](float inX, float inHeight, bool inSplit, float inHalfWidth) {
++					for (float z : { -1.0f, 1.0f })
++						if (inSplit)
++							floor.AddShape(Vec3(inX, inHeight - 0.5f, z), Quat::sIdentity(), new BoxShape(Vec3(cHalf, 0.5f, 1.0f), 0.03f));
++						else if (z > 0.0f)
++							floor.AddShape(Vec3(inX, inHeight - 0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(cHalf, 0.5f, inHalfWidth), 0.03f));
++				};
++				const bool split_back = pattern == EPattern::Grid || pattern == EPattern::Bricks;
++				add_row(-3.0f * cHalf, -0.001f, split_back, 1.0f);
++				add_row(-cHalf, 0.0f, split_back, 1.0f);
++				add_row(cHalf, step, pattern == EPattern::Grid, pattern == EPattern::Wide? 2.0f : pattern == EPattern::Narrow? 0.15f : 1.0f);
++				c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++				BodyCreationSettings settings(new BoxShape(Vec3::sReplicate(0.25f), 0.0f), RVec3(-0.253f, 0.25f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++				settings.mLinearVelocity = Vec3(5, 0, 0);
++				settings.mFriction = settings.mRestitution = settings.mLinearDamping = settings.mAngularDamping = 0.0f;
++				Body &body = c.CreateBody(settings, EActivation::Activate);
++				c.SimulateSingleStep();
++				if (step == 0.0f)
++					CHECK_APPROX_EQUAL(body.GetLinearVelocity(), Vec3(5, 0, 0), 1.0e-3f);
++				else
++					CHECK(body.GetLinearVelocity().GetY() > 0.01f); // A real step still lifts the box
++			}
++	}
++
+ 	TEST_CASE("TestSlideOverSeamBetweenBoxes")
+ 	{
+ 		// A cylinder slides without friction from one box onto the next. Both boxes and the cylinder have the default convex radius,

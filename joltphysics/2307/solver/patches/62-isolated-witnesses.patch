@@ -1,0 +1,190 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1100,6 +1100,83 @@
+ 		}
+ 	}
+ 	outDirection = inNormal;
++	return true;
++}
++
++// The unclipped closest points are already separated. For a lone edge
++// keep the gap between them. Clipping the unrounded faces can instead
++// place them inside one another. A second contact may support the body
++// on a different plane, so only decide after manifold reduction.
++static bool sKeepSeparatedWitnesses(const Body &inBody1, const Body &inBody2, float inDeltaTime, const CollideShapeResult &inResult, Vec3 &ioAxis, float &ioDepth, Vec3 &ioPoint1, Vec3 &ioPoint2)
++{
++	if (ioDepth >= -cDefaultCollisionTolerance || inResult.mShape1Face.size() < 3 || inResult.mShape2Face.size() < 3
++		|| inBody2.IsDynamic() || inBody1.GetShape()->GetType() != EShapeType::Convex
++		|| (inBody2.GetShape()->GetType() != EShapeType::Convex && inBody2.GetShape()->GetType() != EShapeType::Compound)
++		|| inBody1.GetAngularVelocity() != Vec3::sZero() || inBody2.GetAngularVelocity() != Vec3::sZero())
++		return false;
++
++	const Vec3 axis = ioAxis.Normalized();
++	// Preserve face patches on ordinary landings. A tangential sweep
++	// across a rim can also finish over the adjoining flat face.
++	const auto &face1 = inResult.mShape1Face;
++	const auto &face2 = inResult.mShape2Face;
++	Vec3 normal = (face2[1] - face2[0]).Cross(face2[2] - face2[0]).NormalizedOr(Vec3::sZero());
++	if (normal.Dot(axis) < 0.0f)
++		normal = -normal;
++	if (normal == Vec3::sZero() || normal.Dot(axis) >= 0.999999f)
++		return false;
++	const Vec3 sweep = inDeltaTime * (inBody2.GetLinearVelocity() - inBody1.GetLinearVelocity());
++	if (sweep.Dot(axis) > ioDepth + cDefaultCollisionTolerance)
++		return true;
++	float max1 = -FLT_MAX;
++	for (Vec3 v : face1)
++		max1 = max(max1, v.Dot(normal));
++	if (face2[0].Dot(normal) - max1 + min(0.0f, sweep.Dot(normal)) > cDefaultCollisionTolerance)
++		return false;
++
++	// Crossing the original tangent plane doesn't prove a rounded edge will
++	// be hit. Try the axis at closest approach of the two core witnesses.
++	// Validate it with the same support functions used in the GJK step.
++	TransformedShape target = inBody2.GetTransformedShape();
++	if (target.mShape->GetType() == EShapeType::Compound)
++	{
++		SubShapeID remaining;
++		if (target.mShape->GetLeafShape(inResult.mSubShapeID2, remaining) == nullptr)
++			return false;
++		target = target.GetSubShapeTransformedShape(inResult.mSubShapeID2, remaining);
++		if (!remaining.IsEmpty() || target.mShape->GetType() != EShapeType::Convex)
++			return false;
++	}
++	ConvexShape::SupportBuffer buffer1, buffer2;
++	const auto mode = ConvexShape::ESupportMode::ExcludeConvexRadius;
++	const auto *core1 = static_cast<const ConvexShape *>(inBody1.GetShape())->GetSupportFunction(mode, buffer1, Vec3::sOne());
++	const auto *core2 = static_cast<const ConvexShape *>(target.mShape.GetPtr())->GetSupportFunction(mode, buffer2, target.GetShapeScale());
++	const float r1 = core1->GetConvexRadius(), r2 = core2->GetConvexRadius();
++	if (r1 + r2 <= 0.0f || sweep.LengthSq() == 0.0f)
++		return false;
++	const Vec3 line = (r1 + r2 - ioDepth) * axis;
++	const float t = Clamp(-line.Dot(sweep) / sweep.LengthSq(), 0.0f, 1.0f);
++	const Vec3 alt = (line + t * sweep).NormalizedOr(axis);
++	const Vec3 delta = Vec3(target.mShapePositionCOM - inBody1.GetCenterOfMassPosition());
++	const Vec3 local1 = inBody1.GetRotation().Conjugated() * alt;
++	const Vec3 local2 = target.mShapeRotation.Conjugated() * -alt;
++	const float interval1 = core1->GetSupport(local1).Dot(local1) + r1;
++	const float interval2 = core2->GetSupport(local2).Dot(local2) + r2;
++
++	// A fixed projection is linear during translation. Separated at both
++	// endpoints means separated throughout. Keep both points on the surface.
++	const float separation = delta.Dot(alt) - interval1 - interval2;
++	const Vec3 p1 = ioPoint1 + r1 * (alt - axis), p2 = ioPoint2 - r2 * (alt - axis);
++	// When the support feature changes or the trajectory can reach the
++	// edge, keep the original tangent and enforce its actual clearance.
++	if (abs(p1.Dot(alt) - interval1) > 0.25f * cDefaultCollisionTolerance
++		|| abs((delta - p2).Dot(alt) - interval2) > 0.25f * cDefaultCollisionTolerance
++		|| separation + min(0.0f, sweep.Dot(alt)) <= cDefaultCollisionTolerance)
++		return true;
++	ioAxis = alt;
++	ioDepth = -separation;
++	ioPoint1 = p1;
++	ioPoint2 = p2;
+ 	return true;
+ }
+ 
+@@ -1406,6 +1483,14 @@
+ 					const PhysicsSettings &settings = mSystem->mPhysicsSettings;
+ 					Vec3 penetration_axis = inResult.mPenetrationAxis, contact_point1 = inResult.mContactPointOn1, contact_point2 = inResult.mContactPointOn2;
+ 					float penetration_depth = inResult.mPenetrationDepth;
++					if (++mHitCount == 1 && penetration_depth < -cDefaultCollisionTolerance)
++					{
++						mGapPoint1 = contact_point1;
++						mGapPoint2 = contact_point2;
++						mGapAxis = penetration_axis;
++						mGapDepth = penetration_depth;
++						mGap = sKeepSeparatedWitnesses(*mBody1, *mBody2, mDeltaTime, inResult, mGapAxis, mGapDepth, mGapPoint1, mGapPoint2);
++					}
+ 					sPreferFaceNormalForSpeculativeContact(*mBody1, *mBody2, mSystem->mGravity, mDeltaTime, settings, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2);
+ 
+ 					// Calculate normal
+@@ -1572,6 +1657,10 @@
+ 				const Body *		mBody2;
+ 				float				mDeltaTime;
+ 				bool				mValidateBodyPair = true;
++				uint				mHitCount = 0;
++				bool				mGap = false;
++				Vec3				mGapPoint1, mGapPoint2, mGapAxis;
++				float				mGapDepth;
+ 				float				mFloor = FLT_MAX;
+ 				bool				mFlush = true;
+ 				bool				mParallel = true;
+@@ -1626,9 +1715,19 @@
+ 				if (support != nullptr && support != &manifold)
+ 					continue;
+ 
+-				// Wait until all hits have been collected. A later ramp or a second
+-				// level must still get the ordinary average, whatever the hit order.
+-				if (collector.mFlush && collector.mSupported && collector.mOblique)
++				// A lone separated pair has no other support. For a level seam
++				// discard purely speculative rim manifolds only when another hit
++				// provides actual support and the entire pair agrees on one plane.
++				if (collector.mHitCount == 1 && collector.mGap)
++				{
++					manifold.mWorldSpaceNormal = collector.mGapAxis.Normalized();
++					manifold.mPenetrationDepth = collector.mGapDepth;
++					manifold.mRelativeContactPointsOn1.clear();
++					manifold.mRelativeContactPointsOn2.clear();
++					manifold.mRelativeContactPointsOn1.push_back(collector.mGapPoint1);
++					manifold.mRelativeContactPointsOn2.push_back(collector.mGapPoint2);
++				}
++				else if (collector.mFlush && collector.mSupported && collector.mOblique)
+ 				{
+ 					if (!manifold.mHasSupport)
+ 						continue;
+@@ -1700,8 +1799,16 @@
+ 					const PhysicsSettings &settings = mSystem->mPhysicsSettings;
+ 					Vec3 penetration_axis = inResult.mPenetrationAxis, contact_point1 = inResult.mContactPointOn1, contact_point2 = inResult.mContactPointOn2;
+ 					float penetration_depth = inResult.mPenetrationDepth;
+-					sPreferFaceNormalForSpeculativeContact(*mBody1, *mBody2, mSystem->mGravity, mDeltaTime, settings, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2); // Avoid ghost collisions
+-					ManifoldBetweenTwoFaces(contact_point1, contact_point2, penetration_axis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
++					const bool keep_witness = sKeepSeparatedWitnesses(*mBody1, *mBody2, mDeltaTime, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2);
++					if (!keep_witness)
++						sPreferFaceNormalForSpeculativeContact(*mBody1, *mBody2, mSystem->mGravity, mDeltaTime, settings, inResult, penetration_axis, penetration_depth, contact_point1, contact_point2); // Avoid ghost collisions
++					if (keep_witness)
++					{
++						manifold.mRelativeContactPointsOn1.push_back(contact_point1);
++						manifold.mRelativeContactPointsOn2.push_back(contact_point2);
++					}
++					else
++						ManifoldBetweenTwoFaces(contact_point1, contact_point2, penetration_axis, settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
+ 
+ 					// Calculate normal
+ 					manifold.mWorldSpaceNormal = penetration_axis.Normalized();
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -2939,6 +2939,31 @@
+ 			}
+ 	}
+ 
++	TEST_CASE("TestUnsupportedRoundedLedge")
++	{
++		// The unrounded faces overlap in projection, but the rounded corners are separate.
++		// At 2 m/s the original tangent closes but the minimum core spacing is 101.82 mm.
++		for (bool reduce : { false, true })
++			for (bool locked : { false, true })
++				for (float speed : { -0.5f, 0.5f, 2.0f })
++				{
++					PhysicsTestContext c;
++					PhysicsSettings physics = c.GetSystem()->GetPhysicsSettings();
++					physics.mUseManifoldReduction = reduce;
++					c.GetSystem()->SetPhysicsSettings(physics);
++					c.CreateBody(BodyCreationSettings(new BoxShape(Vec3(0.5f, 0.5f, 1.0f), 0.05f), RVec3(0.5f, -0.4995f, 0), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING), EActivation::DontActivate);
++					BodyCreationSettings box(new BoxShape(Vec3::sReplicate(0.5f), 0.05f), RVec3(speed > 1.0f? -0.465f : -0.45f, 0.5f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++					box.mLinearVelocity = Vec3(speed, 0, 0);
++					box.mLinearDamping = box.mAngularDamping = box.mFriction = box.mRestitution = 0.0f;
++					if (locked)
++						box.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
++					Body &body = c.CreateBody(box, EActivation::Activate);
++					c.SimulateSingleStep();
++					CHECK_APPROX_EQUAL(body.GetLinearVelocity(), box.mLinearVelocity + cGravity * c.GetDeltaTime(), 1.0e-5f);
++					CHECK_APPROX_EQUAL(body.GetAngularVelocity(), Vec3::sZero(), 1.0e-5f);
++				}
++	}
++
+ 	TEST_CASE("TestLockedCylinderAcrossFlatSeams")
+ 	{
+ 		// A cylinder sliding diagonally across level tiles with rotation locked

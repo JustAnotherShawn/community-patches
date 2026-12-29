@@ -1,0 +1,13 @@
+mode	scene	workers1	workers_max	first	max	agree
+single	HighSpeed	1	10	0xc1fe5a786d1e2ff3	0xc1fe5a786d1e2ff3	True
+single	ConvexVsMesh	1	10	0xaccc4aaf1652df14	0xaccc4aaf1652df14	True
+single	CharacterVirtual	1	10	0xfda06c5b68200ee8	0xfda06c5b68200ee8	True
+single	Pyramid	1	10	0x8f6bee1d0a6b738d	0x8f6bee1d0a6b738d	True
+single	Ragdoll	1	10	0xc48a2801ec460b4b	0xc48a2801ec460b4b	True
+single	ConvexHullPile	1	10	0x119c0ec4fdf1a537	0x119c0ec4fdf1a537	True
+double	HighSpeed	1	10	0x38638f6a14db636	0x38638f6a14db636	True
+double	ConvexVsMesh	1	10	0x5f5775dbf6f2b8b7	0x5f5775dbf6f2b8b7	True
+double	CharacterVirtual	1	10	0xedb5a1038e08b633	0xedb5a1038e08b633	True
+double	Pyramid	1	10	0x17fa0f4fcaad4049	0x17fa0f4fcaad4049	True
+double	Ragdoll	1	10	0x8d3274ee74f18a70	0x8d3274ee74f18a70	True
+double	ConvexHullPile	1	10	0xd3c26a14cab83ab9	0xd3c26a14cab83ab9	True

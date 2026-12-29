@@ -1,0 +1,152 @@
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1414,9 +1414,22 @@
+ 		|| (body1->GetMotionType() == body2->GetMotionType() && inBodyPair.mBodyB < inBodyPair.mBodyA))
+ 		std::swap(body1, body2);
+ 
+-	// Check if the contact points from the previous frame are reusable and if so copy them
++	// A plate restricted to translation along gravity needs only the tightest active support.
++	auto single_axis_support = [&]() {
++		if (!body1->IsDynamic() || !body2->IsStatic() || !sIsCompoundFloor(*body1, *body2) || body1->IsSensor() || body2->IsSensor())
++			return false;
++
++		const MotionProperties *motion = body1->GetMotionProperties();
++		const EAllowedDOFs dofs = motion->GetAllowedDOFs();
++		return (dofs == EAllowedDOFs::TranslationX || dofs == EAllowedDOFs::TranslationY || dofs == EAllowedDOFs::TranslationZ)
++			&& motion->LockTranslation(mGravity.NormalizedOr(Vec3::sZero())).LengthSq() >= 0.999999f;
++	};
++
++	// The listener can turn the selected support into a sensor even on a persisted contact.
++	// Recheck the other levels in that case. The usual manifold cache still provides warm starts.
+ 	bool pair_handled = false;
+-	if (mPhysicsSettings.mUseBodyPairContactCache && !(body1->IsCollisionCacheInvalid() || body2->IsCollisionCacheInvalid()))
++	if (mPhysicsSettings.mUseBodyPairContactCache && !(body1->IsCollisionCacheInvalid() || body2->IsCollisionCacheInvalid())
++		&& !(GetContactListener() != nullptr && mPhysicsSettings.mUseManifoldReduction && body1->GetUseManifoldReductionWithBody(*body2) && single_axis_support()))
+ 		mContactManager.GetContactsFromCache(ioContactAllocator, *body1, *body2, pair_handled);
+ 
+ 	// If the cache hasn't handled this body pair do actual collision detection
+@@ -1793,18 +1806,15 @@
+ 			// Perform collision detection between the two shapes
+ 			mSimCollideBodyVsBody(*body1, *body2, transform1, transform2, settings, collector, shape_filter.GetFilter());
+ 
+-			// When the body can only translate normal to a fixed floor, every level
+-			// constrains the same scalar. Keep only the tightest point. A lower
+-			// point can otherwise carry a cached impulse for the wrong gap.
+-			MyManifold *support = nullptr;
+-			if (collector.mParallel && collector.mManifolds.size() > 1 && body1->IsDynamic() && body2->IsStatic() && !body1->IsSensor() && !body2->IsSensor())
++			// Try the deepest remaining point first. A listener can disable its constraint
++			// in OnContactAdded or OnContactPersisted, leaving the next level to carry the load.
++			bool link_and_activate_bodies = true;
++			if (collector.mParallel && collector.mManifolds.size() > 1 && single_axis_support())
+ 			{
+-				const MotionProperties *motion = body1->GetMotionProperties();
+-				const EAllowedDOFs dofs = motion->GetAllowedDOFs();
+ 				const Vec3 down = mGravity.NormalizedOr(Vec3::sZero());
+-				if ((dofs == EAllowedDOFs::TranslationX || dofs == EAllowedDOFs::TranslationY || dofs == EAllowedDOFs::TranslationZ)
+-					&& motion->LockTranslation(down).LengthSq() >= 0.999999f)
+-				{
++				for (;;)
++				{
++					MyManifold *support = nullptr;
+ 					float deepest = -FLT_MAX;
+ 					uint point = 0;
+ 					for (MyManifold &m : collector.mManifolds)
+@@ -1818,14 +1828,23 @@
+ 								point = i;
+ 							}
+ 						}
+-					if (support != nullptr)
+-					{
+-						support->mRelativeContactPointsOn1[0] = support->mRelativeContactPointsOn1[point];
+-						support->mRelativeContactPointsOn2[0] = support->mRelativeContactPointsOn2[point];
+-						support->mRelativeContactPointsOn1.resize(1);
+-						support->mRelativeContactPointsOn2.resize(1);
+-					}
++					if (support == nullptr)
++						break;
++
++					support->mRelativeContactPointsOn1[0] = support->mRelativeContactPointsOn1[point];
++					support->mRelativeContactPointsOn2[0] = support->mRelativeContactPointsOn2[point];
++					support->mRelativeContactPointsOn1.resize(1);
++					support->mRelativeContactPointsOn2.resize(1);
++					support->mWorldSpaceNormal = support->mWorldSpaceNormal.Normalized();
++					mContactManager.AddContactConstraint(ioContactAllocator, link_and_activate_bodies, body_pair_handle, *body1, *body2, *support);
++					if (!link_and_activate_bodies || ioContactAllocator.mErrors != EPhysicsUpdateError::None)
++						break; // The pair has a physical constraint or allocation failed
++
++					// Never submit the same sub shape pair twice.
++					support->mRelativeContactPointsOn1.clear();
++					support->mRelativeContactPointsOn2.clear();
+ 				}
++				collector.mManifolds.clear();
+ 			}
+ 
+ 			// A body can straddle a step behind it and a level joint ahead.
+@@ -1963,12 +1982,8 @@
+ 			};
+ 
+ 			// Add the contacts
+-			bool link_and_activate_bodies = true;
+ 			for (MyManifold &manifold : collector.mManifolds)
+ 			{
+-				if (support != nullptr && support != &manifold)
+-					continue;
+-
+ 				// A lone separated pair has no other support. For a level seam
+ 				// discard purely speculative rim manifolds only when another hit
+ 				// provides actual support and the entire pair agrees on one plane.
+diff --git a/UnitTests/Physics/PhysicsTests.cpp b/UnitTests/Physics/PhysicsTests.cpp
+--- a/UnitTests/Physics/PhysicsTests.cpp
++++ b/UnitTests/Physics/PhysicsTests.cpp
+@@ -2783,6 +2783,50 @@
+ 		CHECK_APPROX_EQUAL(float(body.GetPosition().GetY()), 0.2009f, 0.0001f);
+ 	}
+ 
++	TEST_CASE("TestDisabledPlateSupport")
++	{
++		// A listener disables the higher tile, either immediately or after a cached frame.
++		// The lower tile must still stop a plate that can only move along Y.
++		class Listener final : public ContactListener
++		{
++		public:
++			void OnContactAdded(const Body &, const Body &, const ContactManifold &inManifold, ContactSettings &ioSettings) override
++			{
++				if (mDisable && inManifold.GetWorldSpaceContactPointOn1(0).GetY() > -0.0005f)
++					ioSettings.mIsSensor = true;
++			}
++
++			void OnContactPersisted(const Body &inBody1, const Body &inBody2, const ContactManifold &inManifold, ContactSettings &ioSettings) override
++			{
++				OnContactAdded(inBody1, inBody2, inManifold, ioSettings);
++			}
++
++			bool mDisable = false;
++		};
++
++		for (int disable_at : { 0, 3 })
++		{
++			Listener listener;
++			PhysicsTestContext c;
++			c.GetSystem()->SetContactListener(&listener);
++			StaticCompoundShapeSettings floor;
++			floor.SetEmbedded();
++			for (float x : { -0.25f, 0.25f })
++				floor.AddShape(Vec3(x, x < 0.0f? -0.501f : -0.5f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.25f, 0.5f, 1), 0.03f));
++			c.CreateBody(&floor, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
++
++			BodyCreationSettings settings(new BoxShape(Vec3::sReplicate(0.25f), 0), RVec3(0, 0.25f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
++			settings.mAllowedDOFs = EAllowedDOFs::TranslationY;
++			Body &plate = c.CreateBody(settings, EActivation::Activate);
++			for (int i = 0; i < 12; ++i)
++			{
++				listener.mDisable = i >= disable_at;
++				CHECK(c.SimulateSingleStep() == EPhysicsUpdateError::None);
++				CHECK_APPROX_EQUAL(float(plate.GetPosition().GetY()), listener.mDisable? 0.249f : 0.25f, 1.0e-5f);
++			}
++		}
++	}
++
+ 	TEST_CASE("TestRestingTileSupportCapacity")
+ 	{
+ 		// Eight separate plates. Each can move only along Y and touches two parallel

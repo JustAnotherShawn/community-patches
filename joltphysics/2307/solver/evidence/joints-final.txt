@@ -1,0 +1,78 @@
+plain                step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+plain                step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+plain                step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+plain                step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+plain                step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+plain                step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s
+staggered            step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+staggered            step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+staggered            step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+staggered            step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+staggered            step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+staggered            step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s
+forward wider        step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+forward wider        step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+forward wider        step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+forward wider        step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+forward wider        step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+forward wider        step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s
+forward narrower     step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+forward narrower     step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+forward narrower     step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+forward narrower     step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+forward narrower     step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+forward narrower     step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s
+floor turned         step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+floor turned         step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+floor turned         step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+floor turned         step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+floor turned         step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+floor turned         step  -1.00 mm: 320 cases, kicked 288, largest vertical speed 4.359, largest slow down 5.004 m/s
+tiles 1 km off       step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+tiles 1 km off       step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.411, largest slow down 5.145 m/s
+tiles 1 km off       step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.410, largest slow down 5.158 m/s
+tiles 1 km off       step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.405, largest slow down 5.286 m/s
+tiles 1 km off       step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.320, largest slow down 5.876 m/s
+tiles 1 km off       step  -1.00 mm: 320 cases, kicked 288, largest vertical speed 4.359, largest slow down 5.004 m/s
+body 1 km off        step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+body 1 km off        step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.411, largest slow down 5.145 m/s
+body 1 km off        step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.410, largest slow down 5.158 m/s
+body 1 km off        step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.405, largest slow down 5.286 m/s
+body 1 km off        step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.320, largest slow down 5.876 m/s
+body 1 km off        step  -1.00 mm: 320 cases, kicked 288, largest vertical speed 4.359, largest slow down 5.004 m/s
+scaled floor         step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+scaled floor         step   0.01 mm: 320 cases, kicked 304, largest vertical speed 4.411, largest slow down 6.389 m/s
+scaled floor         step   0.10 mm: 320 cases, kicked 304, largest vertical speed 4.410, largest slow down 6.417 m/s
+scaled floor         step   1.00 mm: 320 cases, kicked 304, largest vertical speed 4.378, largest slow down 6.695 m/s
+scaled floor         step   5.00 mm: 320 cases, kicked 304, largest vertical speed 3.564, largest slow down 7.819 m/s
+scaled floor         step  -1.00 mm: 320 cases, kicked 288, largest vertical speed 4.350, largest slow down 6.075 m/s
+turned, 200 m off    step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+turned, 200 m off    step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.413, largest slow down 5.145 m/s
+turned, 200 m off    step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+turned, 200 m off    step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.407, largest slow down 5.286 m/s
+turned, 200 m off    step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.323, largest slow down 5.876 m/s
+turned, 200 m off    step  -1.00 mm: 320 cases, kicked 288, largest vertical speed 4.359, largest slow down 5.004 m/s
+mover turned 20 deg  step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.001, largest slow down 0.000 m/s
+mover turned 20 deg  step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+mover turned 20 deg  step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+mover turned 20 deg  step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+mover turned 20 deg  step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+mover turned 20 deg  step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s
+square grid          step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+square grid          step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+square grid          step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+square grid          step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+square grid          step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+square grid          step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s
+brick wall           step   0.00 mm: 320 cases, kicked   0, largest vertical speed 0.000, largest slow down 0.000 m/s
+brick wall           step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+brick wall           step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+brick wall           step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+brick wall           step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+brick wall           step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s
+open in front        step   0.00 mm: 320 cases, kicked 216, largest vertical speed 4.412, largest slow down 5.144 m/s
+open in front        step   0.01 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.145 m/s
+open in front        step   0.10 mm: 320 cases, kicked 288, largest vertical speed 4.412, largest slow down 5.158 m/s
+open in front        step   1.00 mm: 320 cases, kicked 288, largest vertical speed 4.406, largest slow down 5.286 m/s
+open in front        step   5.00 mm: 320 cases, kicked 304, largest vertical speed 4.322, largest slow down 5.876 m/s
+open in front        step  -1.00 mm: 320 cases, kicked 272, largest vertical speed 4.359, largest slow down 5.004 m/s

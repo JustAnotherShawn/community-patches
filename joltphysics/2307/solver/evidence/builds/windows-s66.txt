@@ -1,0 +1,2 @@
+cross/Windows/s66/PhysicsSystem.cpp.obj: Intel amd64 COFF object file, not stripped, 270 sections, symbol offset=0x203cca, 983 symbols, 1st section name ".text"
+cross/Windows/s66/PhysicsTests.cpp.obj:  Intel amd64 COFF object file, not stripped, 805 sections, symbol offset=0x222ed0, 2213 symbols, 1st section name ".text"

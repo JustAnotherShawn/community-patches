@@ -1,0 +1,8 @@
+single box   reduction off gravity off: 192 cases, 172 hit, 160 turned, worst 4.701 rad/s, sideways 0.0000 m/s
+single box   reduction off gravity on : 192 cases, 189 hit, 163 turned, worst 5.072 rad/s, sideways 0.0000 m/s
+single box   reduction on  gravity off: 192 cases, 172 hit, 160 turned, worst 4.701 rad/s, sideways 0.0000 m/s
+single box   reduction on  gravity on : 192 cases, 189 hit, 163 turned, worst 5.072 rad/s, sideways 0.0000 m/s
+compound     reduction off gravity off: 192 cases, 172 hit, 160 turned, worst 4.701 rad/s, sideways 0.0000 m/s
+compound     reduction off gravity on : 192 cases, 189 hit, 163 turned, worst 5.072 rad/s, sideways 0.0000 m/s
+compound     reduction on  gravity off: 192 cases, 172 hit, 160 turned, worst 4.701 rad/s, sideways 0.0000 m/s
+compound     reduction on  gravity on : 192 cases, 189 hit, 163 turned, worst 5.072 rad/s, sideways 0.0000 m/s
